@@ -92,4 +92,21 @@ function restore(dir, unpacked, o = {}) {
   return { restored: unpacked.files.length, keptAs };
 }
 
-module.exports = { pack, unpack, restore, isBoxOnly, KIND, FORMAT };
+// When this data folder last took a backup in. restore() leaves
+// pre-restore-<time>.json.gz behind every time, so the newest one says when
+// (its file time if the name was changed by hand). null = never restored here.
+function lastRestoreAt(dir) {
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return null; }
+  let best = NaN;
+  for (const n of names) {
+    if (!/^pre-restore-.*\.json\.gz$/.test(n)) continue;
+    const m = /^pre-restore-(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z\.json\.gz$/.exec(n);
+    let t = m ? Date.parse(m[1] + 'T' + m[2] + ':' + m[3] + ':' + m[4] + '.' + m[5] + 'Z') : NaN;
+    if (!Number.isFinite(t)) { try { t = fs.statSync(path.join(dir, n)).mtimeMs; } catch { t = NaN; } }
+    if (Number.isFinite(t) && (!Number.isFinite(best) || t > best)) best = t;
+  }
+  return Number.isFinite(best) ? new Date(best) : null;
+}
+
+module.exports = { pack, unpack, restore, lastRestoreAt, isBoxOnly, KIND, FORMAT };

@@ -4071,6 +4071,59 @@ function restartAfterRestore() {
   if (_restoreRestartHook) return _restoreRestartHook();
   setTimeout(() => process.exit(0), 1500);
 }
+// The trade log inside a backup, read the way this server reads its own
+// (paper rows left out). Throws when the log is there but unreadable.
+function backupLiveRows(unpacked) {
+  const f = (unpacked.files || []).find(x => x.name === 'order_log.json');
+  if (!f) return [];
+  const parsed = JSON.parse(f.data.toString('utf8'));
+  const rows = Array.isArray(parsed) ? parsed : (parsed && parsed.orders);
+  if (!Array.isArray(rows)) throw new Error('not a list of trades');
+  return rows.map(normalizeOrderLogEntry).filter(e => !e.testMode && e.source !== 'test');
+}
+// REPLACING A RESTORE (2026-12-01). The owner, moving to a new server,
+// restored yesterday's backup first and then wanted today's: "Cant we upload
+// backup again". The positions yesterday's file brought in made the server look
+// like one already trading, so the restore was refused. A server whose data
+// came in from a backup may take another one, unless that would hurt a
+// position:
+//  - one this server opened ITSELF since that restore and the backup does not
+//    have would be left with no one managing it;
+//  - one this server has as CLOSED that the backup still has open means the
+//    backup is older than what the server has - going back is refused.
+// A server never restored is refused as before. here = this server's live
+// rows, open = the open ones. Returns { error } or what the restore replaces.
+function planRestoreOverOpen(here, open, unpacked) {
+  const restoredAt = backup.lastRestoreAt(DATA_DIR);
+  if (!restoredAt) {
+    return { error: 'This server is already managing ' + open.length + ' open position' + (open.length === 1 ? '' : 's')
+      + '. Restore is for a NEW server - nothing was changed.' };
+  }
+  let incoming;
+  try { incoming = backupLiveRows(unpacked); } catch (e) {
+    return { error: 'The trade log in this backup could not be read, so it cannot replace the positions this server is managing - nothing was changed.' };
+  }
+  const names = (rows) => {
+    const s = [...new Set(rows.map(r => String(r.symbol || '?').replace(/^[A-Z]+:/, '')))];
+    return s.slice(0, 8).join(', ') + (s.length > 8 ? ' and ' + (s.length - 8) + ' more' : '');
+  };
+  const inBackup = new Map(incoming.map(r => [String(r.id), r]));
+  const ownNew = open.filter(r => Date.parse(r.recordedAt) > restoredAt.getTime() && !inBackup.has(String(r.id)));
+  if (ownNew.length) {
+    const one = ownNew.length === 1;
+    return { error: 'Since it was set up from a backup on ' + restoredAt.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata',
+      day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true })
+      + ', this server has opened ' + names(ownNew) + ' itself. This backup does not have ' + (one ? 'that position' : 'those positions')
+      + ', so restoring it would leave ' + (one ? 'it' : 'them') + ' unmanaged - nothing was changed.'
+      + ' If the old server was trading at the same time, check your broker for shares bought twice.' };
+  }
+  const goingBack = here.filter(r => !isOpenOrderLogEntry(r) && inBackup.has(String(r.id)) && isOpenOrderLogEntry(inBackup.get(String(r.id))));
+  if (goingBack.length) {
+    return { error: 'This backup is older than what this server already has: ' + names(goingBack) + (goingBack.length === 1 ? ' is' : ' are')
+      + ' closed here but still open in the backup. Choose a newer backup - nothing was changed.' };
+  }
+  return { replacedRestoreAt: restoredAt.toISOString() };
+}
 // A restore arrives in pieces small enough for any server's web proxy (the
 // cloud templates leave nginx at 1 MB): one upload in flight, dropped when idle.
 const RESTORE_PART_MAX = 1024 * 1024;
@@ -14294,7 +14347,9 @@ function handleRequest(req, res) {
   // Settings -> Restore from backup. The file arrives in numbered pieces
   // (?id=&part=&parts=), each well under any proxy's body limit; the last one
   // restores and answers. A server already managing open positions is not a
-  // new server, so it is refused - nothing is changed.
+  // new server, so it is refused - nothing is changed - unless those positions
+  // came in with an earlier restore and the new file is safe to take
+  // (planRestoreOverOpen).
   if (parsedUrl.pathname === '/backup/restore' && req.method === 'POST') {
     const q = parsedUrl.query || {};
     const id = String(q.id || ''), part = Number(q.part), parts = Number(q.parts);
@@ -14315,17 +14370,25 @@ function handleRequest(req, res) {
       let unpacked;
       try { unpacked = backup.unpack(Buffer.concat([...Array(parts).keys()].map(i => up.got.get(i)))); }
       catch (e) { return sendJSON({ ok: false, error: e.message }); }
-      const open = readOrderLog().filter(e => !e.testMode && e.source !== 'test' && isOpenOrderLogEntry(e));
+      const here = readOrderLog().filter(e => !e.testMode && e.source !== 'test');
+      const open = here.filter(isOpenOrderLogEntry);
+      let replacedRestoreAt = '';
       if (open.length) {
-        return sendJSON({ ok: false, error: 'This server is already managing ' + open.length + ' open position' + (open.length === 1 ? '' : 's')
-          + '. Restore is for a NEW server - nothing was changed.' });
+        const plan = planRestoreOverOpen(here, open, unpacked);
+        if (plan.error) return sendJSON({ ok: false, error: plan.error });
+        replacedRestoreAt = plan.replacedRestoreAt;
       }
+      let openInBackup = null;
+      try { openInBackup = backupLiveRows(unpacked).filter(isOpenOrderLogEntry).length; } catch (e) { /* the restore goes ahead as before */ }
       let out;
       try { out = backup.restore(DATA_DIR, unpacked); }
       catch (e) { return sendJSON({ ok: false, error: 'Restore failed: ' + (e && e.message) }); }
       console.log('[BACKUP] restored ' + out.restored + ' files from a backup made ' + unpacked.createdAt
-        + ' (Stockkar ' + (unpacked.appVersion || '?') + '); what it replaced is kept as ' + out.keptAs);
-      sendJSON({ ok: true, restored: out.restored, backupCreatedAt: unpacked.createdAt, keptAs: out.keptAs, restarting: true });
+        + ' (Stockkar ' + (unpacked.appVersion || '?') + '); what it replaced is kept as ' + out.keptAs
+        + (replacedRestoreAt ? '; it replaces the restore of ' + replacedRestoreAt + ' (' + open.length + ' open before, ' + openInBackup + ' now)' : ''));
+      sendJSON({ ok: true, restored: out.restored, backupCreatedAt: unpacked.createdAt, keptAs: out.keptAs, restarting: true,
+        ...(openInBackup === null ? {} : { openPositions: openInBackup }),
+        ...(replacedRestoreAt ? { replacedRestoreAt, openBefore: open.length } : {}) });
       restartAfterRestore();
     });
     return;

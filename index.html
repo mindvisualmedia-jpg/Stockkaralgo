@@ -4512,10 +4512,18 @@ async function restoreBackup() {
       if (!last.ok) throw new Error(last.error || 'Restore failed');
     }
     if (!last || !last.restarting) throw new Error('The upload did not finish - choose the file again.');
+    // A second restore replaces the first (owner, 2026-12-01: yesterday's file
+    // went in first) - say so, with the positions before and after.
+    const n = Number(last.openPositions);
+    const positions = Number.isFinite(n) && last.openPositions !== undefined
+      ? ' It has ' + n + ' open position' + (n === 1 ? '' : 's') + (last.replacedRestoreAt ? ' (this server had ' + Number(last.openBefore || 0) + ')' : '') + '.'
+      : '';
     say('<span style="color:var(--green)">Restored ' + last.restored + ' files from the backup of '
-      + escapeHtml(new Date(last.backupCreatedAt).toLocaleString()) + '. Stockkar is restarting &mdash; this page reloads in a few seconds. '
+      + escapeHtml(new Date(last.backupCreatedAt).toLocaleString()) + '.'
+      + (last.replacedRestoreAt ? ' It replaced the backup restored here on ' + escapeHtml(new Date(last.replacedRestoreAt).toLocaleString()) + '.' : '')
+      + positions + ' Stockkar is restarting &mdash; this page reloads in a few seconds. '
       + 'Then check Settings &rarr; Broker (a fixed-IP broker such as Dhan needs this server\'s IP added).</span>');
-    setTimeout(() => location.reload(), 9000);
+    setTimeout(() => location.reload(), 12000);
   } catch (err) { say('<span style="color:var(--red)">' + escapeHtml(err.message) + '</span>'); }
 }
 
