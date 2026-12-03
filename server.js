@@ -180,6 +180,28 @@ function verifyAppLockDob(dob) {
   } catch { return false; }
 }
 
+// SESSIONS SURVIVE A RESTART (2026-12-03). Owner's screenshot: Running Algos
+// read "App is locked" in the middle of the trading day. Sessions lived only in
+// this process, so every restart - an update, a restore, a crash, pm2's 350 MB
+// memory restart - signed the owner out. They are now kept in a box-only file
+// (never in a backup), as the SHA-256 of the cookie, so the file alone opens
+// nothing. A session still ends 12 hours after the PIN, on "Lock app", and
+// (since this change) when the PIN is changed or reset.
+const APP_LOCK_SESSIONS_FILE = path.join(DATA_DIR, 'app_lock_sessions.json');
+const APP_LOCK_SESSION_MS = 12 * 60 * 60 * 1000;
+const appLockKey = (token) => crypto.createHash('sha256').update(String(token)).digest('hex');
+function saveAppLockSessions() {
+  try { writePrivateJson(APP_LOCK_SESSIONS_FILE, { sessions: Object.fromEntries(APP_LOCK_SESSIONS) }); }
+  catch (e) { console.log('[APP-LOCK] could not save sessions - they last until the next restart: ' + (e && e.message)); }
+}
+(function loadAppLockSessions() {
+  const saved = readJsonFile(APP_LOCK_SESSIONS_FILE, null);
+  const now = Date.now();
+  for (const [key, exp] of Object.entries((saved && saved.sessions) || {})) {
+    if (/^[0-9a-f]{64}$/.test(key) && Number(exp) > now && Number(exp) <= now + APP_LOCK_SESSION_MS) APP_LOCK_SESSIONS.set(key, Number(exp));
+  }
+})();
+
 function createAppLockSession() {
   // Sweep expired sessions, then cap the map (oldest-expiry first) so repeated
   // logins can't grow it without bound.
@@ -192,19 +214,34 @@ function createAppLockSession() {
       .forEach(([t]) => APP_LOCK_SESSIONS.delete(t));
   }
   const token = crypto.randomBytes(32).toString('hex');
-  APP_LOCK_SESSIONS.set(token, now + 12 * 60 * 60 * 1000);
+  APP_LOCK_SESSIONS.set(appLockKey(token), now + APP_LOCK_SESSION_MS);
+  saveAppLockSessions();
   return token;
 }
 
 function hasAppLockSession(req) {
   if (!fs.existsSync(APP_LOCK_FILE)) return false;
   const token = parseCookies(req).stockkar_app_session;
-  const expiresAt = token && APP_LOCK_SESSIONS.get(token);
+  if (!token) return false;
+  const key = appLockKey(token);
+  const expiresAt = APP_LOCK_SESSIONS.get(key);
   if (!expiresAt || expiresAt < Date.now()) {
-    if (token) APP_LOCK_SESSIONS.delete(token);
+    if (expiresAt) { APP_LOCK_SESSIONS.delete(key); saveAppLockSessions(); }
     return false;
   }
   return true;
+}
+
+// "Lock app" ends this browser's session; a PIN change or reset ends every
+// other one, so an old browser cannot stay in once the PIN is new.
+function endAppLockSession(token) {
+  if (token && APP_LOCK_SESSIONS.delete(appLockKey(token))) saveAppLockSessions();
+}
+function endOtherAppLockSessions(keepToken) {
+  const keep = keepToken ? appLockKey(keepToken) : '';
+  let ended = 0;
+  for (const key of [...APP_LOCK_SESSIONS.keys()]) if (key !== keep) { APP_LOCK_SESSIONS.delete(key); ended++; }
+  if (ended) saveAppLockSessions();
 }
 
 // A Secure cookie is dropped by the browser over plain HTTP, so the session
@@ -12135,6 +12172,7 @@ function handleRequest(req, res) {
         createdAt: readJsonFile(APP_LOCK_FILE)?.createdAt || new Date().toISOString(),
         pinResetAt: new Date().toISOString(),
       });
+      endOtherAppLockSessions(parseCookies(req).stockkar_app_session);   // this browser stays in
       sendJSON({ ok: true, message: 'PIN and recovery date of birth updated.' });
     });
     return;
@@ -12170,6 +12208,7 @@ function handleRequest(req, res) {
         dobSalt: stored.dobSalt, dobHash: stored.dobHash,
         createdAt: stored.createdAt, pinResetAt: new Date().toISOString(),
       });
+      endOtherAppLockSessions('');   // a reset PIN signs every browser out; this one signs in afresh
       const token = createAppLockSession();
       sendJSON({ ok: true, message: 'PIN reset.' }, 200, {
         'Set-Cookie': `stockkar_app_session=${token}; ${appCookieFlags(req)}Max-Age=43200`,
@@ -12230,8 +12269,7 @@ function handleRequest(req, res) {
   }
 
   if (parsedUrl.pathname === '/app-lock/logout' && req.method === 'POST') {
-    const token = parseCookies(req).stockkar_app_session;
-    if (token) APP_LOCK_SESSIONS.delete(token);
+    endAppLockSession(parseCookies(req).stockkar_app_session);
     sendJSON({ ok: true, message: 'Locked.' }, 200, {
       'Set-Cookie': `stockkar_app_session=; ${appCookieFlags(req)}Max-Age=0`,
     });

@@ -24,7 +24,7 @@ const CUSTOMER = {
   'install_id.json': JSON.stringify({ installId: 'a'.repeat(32) }),
   'test_order_log.json': '[]',
 };
-const BOX_ONLY = ['app_lock.json', 'update_pin.json', 'support_access.json', 'boot_loop.json', 'update_status.json',
+const BOX_ONLY = ['app_lock.json', 'app_lock_sessions.json', 'update_pin.json', 'support_access.json', 'boot_loop.json', 'update_status.json',
   'backup_state.json', 'payload_samples.jsonl', 'angel_instruments.json', 'pre-restore-2026-10-25.json.gz', 'order_log.json.tmp'];
 const BINARY = Buffer.from([0xff, 0x00, 0xfe, 0x80, 0x41]);
 

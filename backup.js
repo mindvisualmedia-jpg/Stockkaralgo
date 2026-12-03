@@ -24,7 +24,7 @@ const zlib = require('zlib');
 
 const KIND = 'stockkar-backup';
 const FORMAT = 1;
-const BOX_ONLY = new Set(['app_lock.json', 'update_pin.json', 'support_access.json', 'boot_loop.json',
+const BOX_ONLY = new Set(['app_lock.json', 'app_lock_sessions.json', 'update_pin.json', 'support_access.json', 'boot_loop.json',
   'update_status.json', 'backup_state.json', 'payload_samples.jsonl', 'angel_instruments.json']);
 const isBoxOnly = (name) => BOX_ONLY.has(name) || /^pre-restore-.*\.json\.gz$/.test(name) || /\.tmp$/.test(name);
 // A plain file name: no folders, so nothing can be written outside the data folder.

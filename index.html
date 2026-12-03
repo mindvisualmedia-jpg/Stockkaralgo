@@ -2955,6 +2955,10 @@ async function submitAppLock() {
     const d = document.getElementById('app-lock-dob'); if (d) d.value = '';
     hideAppLock();
     loadProtectedAppData();
+    // Running Algos kept "App is locked" and the numbers from before the lock
+    // until its next 30-second refresh (owner's screenshot, 2 Dec 2026):
+    // refresh it the moment the PIN is accepted.
+    refreshAlgoScheduleStatus();
   } catch (err) {
     if (msg) msg.textContent = err.message;
   }
