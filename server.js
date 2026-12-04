@@ -11846,11 +11846,17 @@ function checkAlgoScreenerRefresh() {
   next();
 }
 
-function checkBackendSchedule() {
+function checkBackendSchedule(opts) {
   const schedule = readAlgoSchedule();
   const jobs = Array.isArray(schedule.jobs) ? schedule.jobs : [];
   if (!jobs.some(job => job.enabled)) return;
-  const now = getIstNow();
+  // `now` is the IST WALL CLOCK: it answers "which day, what time" for the
+  // window. It is NOT a moment - on a UTC box (every real server) its
+  // toISOString() reads 5.5 h ahead. Stamps below use new Date() (2026-12-04:
+  // a future 'running' stamp counts as stale, so the lock never held and a
+  // second check of the same algo started on the next 30-second tick).
+  // opts.now: tests only, the same seam as runTelegramBackup.
+  const now = (opts && opts.now) || getIstNow();
   const day = now.getDay();
   const dateKey = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-' + String(now.getDate()).padStart(2, '0');
   const nowMinutes = now.getHours() * 60 + now.getMinutes();
@@ -11889,7 +11895,7 @@ function checkBackendSchedule() {
       latestJob.checkCount = 0;
       latestJob.lastCheckAt = null;
       latestJob.nextCheckAt = null;
-      latestJob.lastResult = { status: 'monitoring', at: now.toISOString(), message: 'Monitoring window started' };
+      latestJob.lastResult = { status: 'monitoring', at: new Date().toISOString(), message: 'Monitoring window started' };
     }
     // Halted after an account error today -> don't auto-retry; wait for Run now.
     if (latestJob.haltedDate === dateKey) return;
@@ -11902,7 +11908,7 @@ function checkBackendSchedule() {
     }
     if (latestJob.nextCheckAt && new Date(latestJob.nextCheckAt).getTime() > Date.now()) return;
     latestJob.lastRunDate = dateKey;
-    latestJob.lastRunAt = now.toISOString();
+    latestJob.lastRunAt = new Date().toISOString();   // the real moment: the 'running' lock is aged from it
     latestJob.lastCheckAt = latestJob.lastRunAt;
     latestJob.checkCount = Number(latestJob.checkCount || 0) + 1;
     latestJob.lastResult = { status: 'running', at: latestJob.lastRunAt, message: 'Checking criteria' };
@@ -17269,6 +17275,9 @@ if (process.env.STOCKKAR_TEST_INTERNALS === '1') {
     // Swing sectors / Swing indices (2026-11-17): the filter, the loader and a
     // real scheduled check, against a faked stockkar.in.
     filterStocksBySectorIndustry, resolveSwingFilter, normalizeSwingLevels, runScheduledAlgo,
+    // The scheduler tick itself (2026-12-04), so a harness can fire it the way
+    // the 30-second timer does - twice while one check is still in flight.
+    checkBackendSchedule,
     resetSwingCache: () => { _swingCache.clear(); _swingWaiters.clear(); },
     scripMasterCaches: () => ({ dhan: dhanSecurityCache, series: dhanSeriesCache, lot: dhanLotCache, equity: equityInstrumentCache, angel: angelInstrumentCache }),
     resetScripMasterCaches: () => {
