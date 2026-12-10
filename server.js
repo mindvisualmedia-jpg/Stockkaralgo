@@ -590,11 +590,37 @@ function entryRsiReading(stock) {
   return Number.isFinite(v) ? Math.round(v * 100) / 100 : null;
 }
 
-// The job's criteria line plus this stock's actual reading. Source is
-// deliberately NOT recorded - the value is what a human needs.
+// THE SCORE AT ENTRY, AND THE DAY IT IS FROM (2026-12-10) - the RSI lesson
+// again, plus a date. A demand score is the PREVIOUS session's (see
+// stockkarScoreDate), so the Demand Checker matches the row only on that date:
+// KAJARIACER's row named only its Big Player band, the Checker showed 40 for
+// the buy day, and the newest score at the buy (75) belonged to the day before.
+// "Big Player Score 75 as of 08 Dec 2026"; no date on the row -> "at entry".
+const SCORE_DATE_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function scoreDateText(ymd) {
+  const m = String(ymd || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const mon = m ? SCORE_DATE_MONTHS[Number(m[2]) - 1] : '';
+  return mon ? m[3] + ' ' + mon + ' ' + m[1] : '';   // the Demand Checker's own "09 Dec 2026"
+}
+function entryScoreReadings(stock) {
+  return (stock && Array.isArray(stock.criteria) ? stock.criteria : [])
+    .filter(c => c && c.type === 'score' && Number.isFinite(Number(c.value)))
+    .map(c => {
+      const day = scoreDateText(c.asOf);
+      return indicatorLabel(c.indicator) + ' ' + Math.round(Number(c.value) * 100) / 100
+        + (day ? ' as of ' + day : ' at entry');
+    });
+}
+
+// The job's criteria line plus this stock's actual readings: scores first (they
+// follow the rules they answer), RSI last as before - so a row with no score
+// filter reads exactly as it did. Source is deliberately NOT recorded - the
+// value (and for a score, its day) is what a human needs.
 function entryCriteriaWithReadings(base, stock) {
+  const parts = entryScoreReadings(stock);
   const rsi = entryRsiReading(stock);
-  return rsi === null ? base : base + ' · RSI ' + rsi + ' at entry';
+  if (rsi !== null) parts.push('RSI ' + rsi + ' at entry');
+  return parts.length ? base + ' · ' + parts.join(' · ') : base;
 }
 
 // TARGETS ARE T1/T2 (2026-08-17). A new or edited algo must carry at least
@@ -6246,21 +6272,29 @@ function scoreFieldWithEnd(row, endKeys, baseKeys) {
   return numberFromValue(findTechnicalField(row, baseKeys));
 }
 
+// The _END column names, shared with stockkarScoreDate so the date always
+// belongs to the column the value was read from.
+const SCORE_END_KEYS = {
+  big_player_score: ['big_player_score_end', 'bigplayer_score_end', 'big player score end'],
+  growth_score: ['growth_score_end', 'growth score end'],
+  momentum_score: ['momentum_score_end', 'momentum score end'],
+};
+
 function getStockkarScoreValue(indicator, row) {
   const key = String(indicator || '').toLowerCase();
   if (key === 'big_player_score') {
     return scoreFieldWithEnd(row,
-      ['big_player_score_end', 'bigplayer_score_end', 'big player score end'],
+      SCORE_END_KEYS.big_player_score,
       ['big_player_score', 'bigplayer_score', 'big_player', 'bigplayer', 'big player score', 'Big Player Score', 'big player']);
   }
   if (key === 'growth_score') {
     return scoreFieldWithEnd(row,
-      ['growth_score_end', 'growth score end'],
+      SCORE_END_KEYS.growth_score,
       ['growth_score', 'growth', 'Growth Score', 'growth score']);
   }
   if (key === 'momentum_score') {
     return scoreFieldWithEnd(row,
-      ['momentum_score_end', 'momentum score end'],
+      SCORE_END_KEYS.momentum_score,
       ['momentum_score', 'momentum', 'Momentum Score', 'momentum score']);
   }
   if (key === 'returns_efficiency') {
@@ -6284,6 +6318,25 @@ function getStockkarScoreValue(indicator, row) {
     ]));
   }
   return NaN;
+}
+
+// THE DAY A DEMAND SCORE BELONGS TO (2026-12-10). stockkar.in scores a day from
+// that day's CLOSE and writes it at night, so a morning scan only ever has the
+// previous session's score. KAJARIACER: bought 9 Dec at 9:25, when the newest
+// Big Player score anywhere was 8 Dec's 75; that night 9 Dec scored 40, which
+// is what the Demand Checker showed afterwards. The row could not say which
+// day its number came from, or what the number was. Saved screeners ship the date
+// beside the score: demand_end_date with the _END column (a date window),
+// demand_latest_date with the plain column (latest mode). Other sources carry
+// none: '' then, never a guess. YYYY-MM-DD.
+function stockkarScoreDate(indicator, row) {
+  const key = String(indicator || '').toLowerCase();
+  if (!row || !Object.prototype.hasOwnProperty.call(SCORE_END_KEYS, key)) return '';
+  const end = findTechnicalField(row, SCORE_END_KEYS[key]);
+  const usedEnd = end !== undefined && end !== null && String(end).trim() !== '';   // scoreFieldWithEnd's own test
+  const raw = findTechnicalField(row, [usedEnd ? 'demand_end_date' : 'demand_latest_date']);
+  const m = String(raw === undefined || raw === null ? '' : raw).match(/^(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : '';
 }
 
 function isScoreEntryFilter(filter) {
@@ -6706,6 +6759,9 @@ function buildAlgoCandidates(tvData, cfg) {
           indicator: filter.indicator,
           type: rangeMode ? 'range' : 'score',
           value: band.value,
+          // The day a demand score belongs to ('' when the row carries none) -
+          // recorded on the entry row by entryCriteriaWithReadings.
+          asOf: rangeMode ? '' : stockkarScoreDate(filter.indicator, row),
           minScore: band.low,
           maxScore: band.high,
           minValue: band.low,
@@ -17278,6 +17334,8 @@ if (process.env.STOCKKAR_TEST_INTERNALS === '1') {
     // The scheduler tick itself (2026-12-04), so a harness can fire it the way
     // the 30-second timer does - twice while one check is still in flight.
     checkBackendSchedule,
+    // The score at entry and the day it is from (2026-12-10).
+    buildAlgoCandidates, entryCriteriaWithReadings, stockkarScoreDate,
     resetSwingCache: () => { _swingCache.clear(); _swingWaiters.clear(); },
     scripMasterCaches: () => ({ dhan: dhanSecurityCache, series: dhanSeriesCache, lot: dhanLotCache, equity: equityInstrumentCache, angel: angelInstrumentCache }),
     resetScripMasterCaches: () => {
