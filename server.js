@@ -3005,6 +3005,98 @@ function entryAllowedByBroker(brokerId) {
   } catch (e) { return true; }   // a policy bug must never stop the trade
 }
 
+// ---- ALGOS FOLLOW THE ACTIVE BROKER (2026-12-14) ---------------------------
+// A switch used to move no algo: each kept the broker it was saved with, so
+// after Zerodha -> Dhan the customer's algo failed "Zerodha token expired"
+// forever (one active broker = an algo elsewhere can never enter). Now an algo
+// moves with the switch once it holds nothing on its old broker; until then
+// its open rows finish there (exits work from each ROW's broker). The rules
+// are brokerPolicy.algoBrokerFollow / newAlgoBroker.
+function brokerFollowContext(activeOverride) {
+  // A move is for good, so it needs a box that is SURELY one-broker. Every
+  // licence failure (expired, bound to another account, revoked, unreadable)
+  // falls back to the base product, which reads as "no Multi-broker" - a
+  // Multi-broker owner's algos must not be moved by that. So: a licence key
+  // installed but not valid right now, or a licence that cannot be read,
+  // moves nothing and saves new algos as sent (as before); once the licence
+  // is fixed, the algos follow at their next check.
+  let multiBroker = false, unsure = false;
+  try {
+    const ent = entitlements();
+    multiBroker = !!licensing.allowsMultiBroker(ent);
+    const lic = (ent && ent.license) || {};
+    unsure = lic.reason === 'error' || (!!lic.installed && !lic.valid);
+  } catch (e) { unsure = true; }
+  return {
+    activeBroker: activeOverride || getActiveBroker(),
+    multiBroker,
+    enforce: !unsure && process.env.STOCKKAR_ONE_BROKER_ENFORCE !== '0',
+  };
+}
+
+function algoFollowVerdict(job, ctx) {
+  const c = (job && job.config) || {};
+  try {
+    return brokerPolicy.algoBrokerFollow({
+      ...ctx, algoBroker: c.broker, segment: c.segment,
+      openRows: () => jobOpenRows(job.id, !!c.testMode).length,
+    });
+  } catch (e) { return { move: false, reason: 'free' }; }   // never block a check on this
+}
+
+// Re-point one job: the new broker, born with the store's identity for it (the
+// old broker's key would be sent to the new broker otherwise). Clears a failed
+// last result - it was the old broker's error, not this algo's.
+function moveJobBroker(job, to, why) {
+  const from = String(job.config.broker || 'dhan').toLowerCase();
+  const creds = storeCredentialsFor(to);
+  job.config.broker = to;
+  job.config.dhanClient = creds ? creds.dhanClient : '';
+  job.config.dhanToken = creds ? creds.dhanToken : '';
+  job.brokerMovedFrom = from;
+  job.brokerMovedAt = new Date().toISOString();
+  if (job.lastResult && job.lastResult.status === 'failed') job.lastResult = null;
+  // A halt today was the old broker's account error. A config-level halt
+  // (no target, No-SL live off) is re-raised by the next check anyway.
+  job.haltedDate = '';
+  job.haltedReason = '';
+  job.consecFailedScans = 0;
+  console.log('[BROKER] algo ' + job.id + ' moved ' + from + ' -> ' + to + ' (' + why + ')');
+}
+
+// For the Running Algos card: null when the algo trades on the active broker
+// (or every broker may take entries).
+function brokerFollowForCard(job, ctx) {
+  if (!job || !job.config || job.status === 'cancelled') return null;
+  const v = algoFollowVerdict(job, ctx);
+  if (v.move) return { to: v.to, reason: 'next-check', open: 0 };
+  if (v.reason === 'open' || v.reason === 'mtf' || v.reason === 'unsupported') return { to: v.to, reason: v.reason, open: v.open || 0 };
+  return null;
+}
+
+// What a switch to `target` does to every saved algo (preview = no writes),
+// or does it (after the switch itself is recorded). Names only - the page
+// words the confirm box from these counts.
+function followActiveBroker(why, opts) {
+  const preview = !!(opts && opts.preview);
+  const ctx = brokerFollowContext(opts && opts.target);
+  const schedule = readAlgoSchedule();
+  const out = { activeBroker: ctx.activeBroker || null, moved: [], waiting: [], stuck: [] };
+  let changed = false;
+  (schedule.jobs || []).forEach(job => {
+    if (!job || !job.config || job.status === 'cancelled') return;
+    const v = algoFollowVerdict(job, ctx);
+    const name = job.config.algoName || job.config.screenerSourceName || job.config.screenerName || job.id;
+    if (v.move) {
+      out.moved.push(name);
+      if (!preview) { moveJobBroker(job, v.to, why); changed = true; }
+    } else if (v.reason === 'open') out.waiting.push({ name, open: v.open, from: String(job.config.broker || 'dhan').toLowerCase() });
+    else if (v.reason === 'mtf' || v.reason === 'unsupported') out.stuck.push({ name, reason: v.reason, from: String(job.config.broker || 'dhan').toLowerCase() });
+  });
+  if (changed) writeAlgoSchedule(schedule);
+  return out;
+}
+
 // Open order-log rows grouped by the broker whose job placed them, so the UI
 // can say "finishing: 2 open on Dhan" instead of a bare disabled row.
 function openCountByBroker() {
@@ -11917,6 +12009,7 @@ function checkBackendSchedule(opts) {
   const dateKey = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-' + String(now.getDate()).padStart(2, '0');
   const nowMinutes = now.getHours() * 60 + now.getMinutes();
   if (day === 0 || day === 6) return;
+  const followCtx = brokerFollowContext();   // once per tick, not per job
 
   jobs.forEach((job) => {
     if (!job.enabled) return;
@@ -11963,6 +12056,11 @@ function checkBackendSchedule(opts) {
       return;
     }
     if (latestJob.nextCheckAt && new Date(latestJob.nextCheckAt).getTime() > Date.now()) return;
+    // Follows the active broker once its positions on the old one have
+    // closed (2026-12-14). Here - not earlier - so the 'running' write just
+    // below saves it, instead of an unsaved move being re-logged every tick.
+    const follow = algoFollowVerdict(latestJob, followCtx);
+    if (follow.move) moveJobBroker(latestJob, follow.to, 'its positions on the old broker have closed');
     latestJob.lastRunDate = dateKey;
     latestJob.lastRunAt = new Date().toISOString();   // the real moment: the 'running' lock is aged from it
     latestJob.lastCheckAt = latestJob.lastRunAt;
@@ -13619,14 +13717,17 @@ function handleRequest(req, res) {
   }
 
   if (parsedUrl.pathname === '/broker/active' && req.method === 'POST') {
-    getBody(({ broker }) => {
+    getBody(({ broker, preview }) => {
       const b = String(broker || '').toLowerCase();
       if (!['dhan', 'zerodha', 'upstox', 'angelone', 'fyers'].includes(b)) {
         return sendJSON({ ok: false, error: 'Unknown broker: ' + b }, 400);
       }
+      // preview: what the switch WOULD do to the algos, for the confirm box.
+      if (preview) return sendJSON({ ok: true, preview: true, algos: followActiveBroker('preview', { preview: true, target: b }) });
       writeActiveBroker(b, 'user');
       console.log('[BROKER] active broker set to ' + b + ' (user)');
-      sendJSON({ ok: true, activeBroker: b, openByBroker: openCountByBroker() });
+      const algos = followActiveBroker('broker switched to ' + b);
+      sendJSON({ ok: true, activeBroker: b, openByBroker: openCountByBroker(), algos });
     });
     return;
   }
@@ -13756,8 +13857,15 @@ function handleRequest(req, res) {
 
   if (parsedUrl.pathname === '/algo-schedule/status') {
     const schedule = readAlgoSchedule();
+    const followCtx = brokerFollowContext();
     const jobs = (schedule.jobs || []).map(job => ({
       id: job.id,
+      // The card says where the algo trades when that is not the active
+      // broker (2026-12-14): waiting for its positions there to close, stuck
+      // (MTF / a broker that runs no algos), or moving at its next check.
+      brokerFollow: brokerFollowForCard(job, followCtx),
+      brokerMovedFrom: job.brokerMovedFrom || '',
+      brokerMovedAt: job.brokerMovedAt || '',
       enabled: !!job.enabled,
       status: job.status || (job.enabled ? 'active' : 'cancelled'),
       createdAt: job.createdAt,
@@ -13894,6 +14002,15 @@ function handleRequest(req, res) {
         // a missing target, so a new algo must state one explicitly.
         const tgtErr = validateTargetConfig(cfg);
         if (tgtErr) return sendJSON({ ok: false, error: tgtErr });
+        // BORN ON THE ACTIVE BROKER (2026-12-14). One-broker mode lets only the
+        // active broker take entries, so a new algo saved anywhere else was
+        // dead on arrival - and a page opened before a switch still sent the
+        // old broker ("switched to Dhan, created a new algo, still Zerodha").
+        const bornOn = brokerPolicy.newAlgoBroker({ requested: cfg.broker, ...brokerFollowContext() });
+        if (bornOn !== String(cfg.broker || 'dhan').toLowerCase()) {
+          console.log('[BROKER] new algo sent broker ' + (cfg.broker || 'dhan') + ' - saved on the active broker ' + bornOn);
+          cfg.broker = bornOn;
+        }
         // MTF on a non-MTF broker is refused at SAVE, not discovered at the first
         // scan (2026-08-17). The wizard says it at the click; this is the belt.
         const mtfErr = brokerPolicy.mtfEntryBlock({ broker: cfg.broker, segment: cfg.segment });
@@ -13953,6 +14070,17 @@ function handleRequest(req, res) {
           }
           const tgtErr2 = validateTargetConfig(newCfg);
           if (tgtErr2) return sendJSON({ ok: false, error: tgtErr2 });
+          // One-broker mode (2026-12-14): an edit saves the algo on the active
+          // broker, like a new one - unless it still holds positions on its
+          // own broker; those finish there first and the algo follows by
+          // itself once they close (moving early could buy a held stock twice).
+          const editFrom = String(job.config?.broker || 'dhan').toLowerCase();
+          const editCtx = brokerFollowContext();
+          let editTo = brokerPolicy.newAlgoBroker({ requested: newCfg.broker, ...editCtx });
+          const editOneBroker = editCtx.enforce !== false && !editCtx.multiBroker && !!editCtx.activeBroker;
+          if (editOneBroker && editTo !== editFrom
+              && jobOpenRows(job.id, !!(newCfg.testMode ?? job.config?.testMode)).length > 0) editTo = editFrom;
+          if (editTo !== String(newCfg.broker || 'dhan').toLowerCase()) newCfg.broker = editTo;
           const mtfErr2 = brokerPolicy.mtfEntryBlock({ broker: newCfg.broker, segment: newCfg.segment });
           if (mtfErr2) return sendJSON({ ok: false, error: mtfErr2 });
           const endTime = newCfg.endTime && /^\d{2}:\d{2}$/.test(String(newCfg.endTime)) ? newCfg.endTime : '10:30';
@@ -13968,6 +14096,13 @@ function handleRequest(req, res) {
             dhanClient: job.config?.dhanClient,
             dhanToken: job.config?.dhanToken,
           };
+          // A broker change takes the NEW broker's stored identity - the old
+          // broker's key would otherwise be sent to the new broker.
+          if (String(newCfg.broker || 'dhan').toLowerCase() !== editFrom) {
+            const born = storeCredentialsFor(String(newCfg.broker || 'dhan').toLowerCase());
+            preserved.dhanClient = born ? born.dhanClient : '';
+            preserved.dhanToken = born ? born.dhanToken : '';
+          }
           job.config = { ...job.config, ...newCfg, ...preserved, endTime, checkIntervalMinutes: interval };
           job.screenerRefreshedDate = '';   // force a fresh screener pull on next refresh
           job.updatedAt = new Date().toISOString();
@@ -17336,6 +17471,9 @@ if (process.env.STOCKKAR_TEST_INTERNALS === '1') {
     checkBackendSchedule,
     // The score at entry and the day it is from (2026-12-10).
     buildAlgoCandidates, entryCriteriaWithReadings, stockkarScoreDate,
+    // Algos follow the active broker (2026-12-14).
+    brokerFollowContext, algoFollowVerdict, moveJobBroker, followActiveBroker, brokerFollowForCard,
+    getActiveBroker, writeActiveBroker, readAlgoSchedule, writeAlgoSchedule, entitlements,
     resetSwingCache: () => { _swingCache.clear(); _swingWaiters.clear(); },
     scripMasterCaches: () => ({ dhan: dhanSecurityCache, series: dhanSeriesCache, lot: dhanLotCache, equity: equityInstrumentCache, angel: angelInstrumentCache }),
     resetScripMasterCaches: () => {

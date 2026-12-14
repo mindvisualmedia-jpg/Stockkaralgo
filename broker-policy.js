@@ -202,6 +202,50 @@ function mtfEntryBlock({ broker, segment }) {
     + '(it will not be quietly placed as CNC either). Edit the algo and choose CNC, or run it on Dhan / Zerodha.';
 }
 
+// ALGOS FOLLOW THE ACTIVE BROKER (2026-12-14). A customer switched Zerodha ->
+// Dhan; the header said "Dhan: active" but his algo kept failing "Zerodha
+// token expired". Each algo kept the broker it was saved with, a switch moved
+// none of them, and with one active broker an algo on any other broker can
+// never take an entry - it was dead. A NEW algo even took the page's broker
+// picker, which a tab opened before the switch still had on Zerodha.
+// Brokers whose live algos run (the page offers algos on these four only).
+const ALGO_BROKERS = Object.freeze(['dhan', 'zerodha', 'angelone', 'fyers']);
+
+// The broker a new or edited algo is saved on. One-broker mode: the active
+// broker, whatever the page sent. Otherwise (multibroker add-on, the env
+// escape hatch, nothing recorded) the page's choice, as before.
+function newAlgoBroker({ requested, activeBroker, multiBroker, enforce }) {
+  const req = String(requested || 'dhan').toLowerCase();
+  if (enforce === false || multiBroker || !activeBroker) return req;
+  const a = String(activeBroker).toLowerCase();
+  return ALGO_BROKERS.includes(a) ? a : req;
+}
+
+/**
+ * Should a saved algo move onto the active broker now?
+ *  { move: true, to }                     - yes
+ *  { move: false, reason: 'free' }        - every broker takes entries (or none recorded)
+ *  { move: false, reason: 'same' }        - already there
+ *  { move: false, to, reason: 'unsupported' } - the active broker runs no algos
+ *  { move: false, to, reason: 'open', open } - still holds positions on its broker;
+ *    it moves once they close (its "already held" and re-entry checks are per
+ *    broker, so moving early could buy the same stock twice)
+ *  { move: false, to, reason: 'mtf' }     - set to MTF, which `to` does not offer
+ * openRows may be a number or a function (called only when it matters - it
+ * reads the order log).
+ */
+function algoBrokerFollow({ algoBroker, activeBroker, multiBroker, enforce, segment, openRows }) {
+  if (enforce === false || multiBroker || !activeBroker) return { move: false, reason: 'free' };
+  const from = String(algoBroker || 'dhan').toLowerCase();
+  const to = String(activeBroker).toLowerCase();
+  if (from === to) return { move: false, reason: 'same' };
+  if (!ALGO_BROKERS.includes(to)) return { move: false, to, reason: 'unsupported' };
+  const open = Number(typeof openRows === 'function' ? openRows() : openRows) || 0;
+  if (open > 0) return { move: false, to, reason: 'open', open };
+  if (mtfEntryBlock({ broker: to, segment })) return { move: false, to, reason: 'mtf' };
+  return { move: true, to };
+}
+
 function readLooksBroken(knownIds, seenIds, opts) {
   const known = [...new Set((knownIds || []).filter(Boolean).map(String))];
   if (!known.length) return false;                      // nothing known -> nothing to doubt
@@ -411,4 +455,4 @@ function renewalReason(brokerId, status, opts = {}) {
   return { why: '', action: '' };   // renewed today and not rejected: the read failed for some other reason
 }
 
-module.exports = { renewalReason, cleanHeaderValue, foldDigits, modifyBudget, entryAllowed, deriveActiveBroker, zerodhaInstrumentGate, probeFailureKind, probeMarksAuthFailure, PROBE_FAIL_STREAK_RED, readLooksBroken, isRateLimitError, entryProtectionBlock, MTF_SUPPORT, brokerSupportsMtf, mtfEntryBlock, detectRebase };
+module.exports = { renewalReason, cleanHeaderValue, foldDigits, modifyBudget, entryAllowed, deriveActiveBroker, zerodhaInstrumentGate, probeFailureKind, probeMarksAuthFailure, PROBE_FAIL_STREAK_RED, readLooksBroken, isRateLimitError, entryProtectionBlock, MTF_SUPPORT, brokerSupportsMtf, mtfEntryBlock, detectRebase, ALGO_BROKERS, newAlgoBroker, algoBrokerFollow };

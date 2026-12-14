@@ -5282,10 +5282,35 @@ function openBrokerSwitch() {
   }).join('')
   + (single
     ? '<div style="font-size:11.5px;color:var(--muted);padding:10px 4px 2px">One broker at a time on this plan. '
-      + 'Switching moves NEW entries only \u2014 open positions on the old broker keep their stop-losses, targets and exits until closed. '
+      + 'Switching moves new entries and your algos \u2014 an algo still holding positions on the old broker moves once they close, '
+      + 'and those positions keep their stop-losses, targets and exits until closed. '
       + 'Want two brokers together? The Multi-broker add-on unlocks it \u2014 contact Stockkar.</div>'
     : '');
   document.getElementById('broker-switch-modal').style.display = 'flex';
+}
+
+// What a switch does to the saved algos, for the confirm box (2026-12-14:
+// algos now move with the switch; before, none did and they failed on the
+// old broker's token). `algos` is the server's dry run; null = unknown.
+function brokerSwitchAlgoLines(algos, v) {
+  if (!algos) return '';
+  const count = k => (Array.isArray(algos[k]) ? algos[k].length : 0);
+  const moved = count('moved'), waiting = count('waiting'), stuck = count('stuck');
+  let out = '';
+  if (moved) out += '\u2022 ' + moved + (moved === 1 ? ' algo moves' : ' algos move') + ' to ' + brokerDisplayName(v) + ' now.\n';
+  if (waiting) {
+    const froms = Array.from(new Set(algos.waiting.map(a => String(a.from || 'dhan'))));
+    const on = froms.length === 1 ? brokerDisplayName(froms[0]) : 'their current brokers';
+    out += '\u2022 ' + waiting + (waiting === 1 ? ' algo still holds positions on ' + on + ': no new entries until those close, then it moves'
+      : ' algos still hold positions on ' + on + ': no new entries until those close, then they move') + ' to ' + brokerDisplayName(v) + '.\n';
+  }
+  if (stuck) {
+    const mtf = (algos.stuck || []).some(a => a.reason === 'mtf');
+    out += '\u2022 ' + stuck + (stuck === 1 ? ' algo stays' : ' algos stay') + ' where ' + (stuck === 1 ? 'it is' : 'they are') + ': '
+      + (mtf ? 'set to MTF, which ' + brokerDisplayName(v) + ' does not offer (edit to CNC to move).\n'
+        : brokerDisplayName(v) + ' cannot run algos yet.\n');
+  }
+  return out;
 }
 
 // Explicit switch: confirm (naming what keeps running), tell the SERVER (the
@@ -5294,8 +5319,11 @@ function openBrokerSwitch() {
 async function switchActiveBroker(v) {
   const from = serverActiveBroker || currentBroker();
   const finishing = Number(serverOpenByBroker[from] || 0);
+  let algos = null;
+  try { const p = await api('/broker/active', { broker: v, preview: true }); if (p && p.ok) algos = p.algos || null; } catch (e) {}
   const msg = 'Make ' + brokerDisplayName(v) + ' your active broker?\n\n'
     + '\u2022 NEW entries will use ' + brokerDisplayName(v) + ' only.\n'
+    + brokerSwitchAlgoLines(algos, v)
     + (finishing
       ? '\u2022 ' + finishing + ' open position' + (finishing === 1 ? '' : 's') + ' on ' + brokerDisplayName(from)
         + (finishing === 1 ? ' keeps its' : ' keep their') + ' stop-loss / target management until closed.\n'
@@ -5308,6 +5336,8 @@ async function switchActiveBroker(v) {
     serverActiveBroker = v;
   } catch (e) { alert('Could not switch broker: ' + e.message); return; }
   pickBroker(v);
+  // The cards show the moved algos at once, not at the next 30-second refresh.
+  try { if (typeof refreshAlgoScheduleStatus === 'function') refreshAlgoScheduleStatus(); } catch (e) {}
 }
 function closeBrokerSwitch() { document.getElementById('broker-switch-modal').style.display = 'none'; }
 function pickBroker(v) {
@@ -10612,7 +10642,10 @@ function applyAlgoScheduleUi(schedule) {
     // a token ("the token is categorised under cautionary listings"). Only
     // explicit auth phrasings, or the MEASURED token status, flip this card.
     const tokenTextFailed = /token\s*(is\s*)?(expired|invalid|has\s*expired)|invalid\s*token|expired\s*token|session\s*(has\s*)?expired|generate\s*token|token\s*not\s*(found|valid|saved)|no\s+\w+\s+token/i.test(String(lastText));
-    const tokenFailed = tokenTextFailed || (jobTokenStatus && ['expired','renew-failed'].includes(jobTokenStatus.status));
+    // An algo about to leave this broker (nothing left open on it) no longer
+    // needs its token: renewing it is not the fix, the move is (2026-12-14).
+    const leavingBroker = !!(job.brokerFollow && job.brokerFollow.reason === 'next-check');
+    const tokenFailed = !leavingBroker && (tokenTextFailed || (jobTokenStatus && ['expired','renew-failed'].includes(jobTokenStatus.status)));
     // The Open tile must show the count that actually GATES entries. Two
     // exist: job.openPositions is the ORDER LOG count, while the entry cap
     // uses max(log, broker-truth) and the scan reports that as
@@ -10713,7 +10746,31 @@ function applyAlgoScheduleUi(schedule) {
       : '';
     const showLast = displayLastText && displayLastText !== '-' && !/^(complete|window-complete|monitoring)$/i.test(displayLastText);
     const lastLine = showLast ? '<div class="ra-last">&#9432; Last: ' + escapeHtml(displayLastText) + '</div>' : '';
-    return '<div class="' + cardCls + '">' + head + enforced + stats + scanLine + chipsHtml + alert + lastLine + '</div>';
+    // WHERE IT TRADES when that is not the active broker (2026-12-14): the
+    // card said only "Zerodha token expired" after a switch to Dhan.
+    const bf = job.brokerFollow;
+    const onB = brokerDisplayName(brokerId);
+    let brokerNote = '';
+    if (bf && bf.reason === 'open') {
+      const n = Number(bf.open) || 0;
+      // One-broker rule: no new entries on a broker that is not active.
+      brokerNote = 'On ' + onB + ' until its ' + n + ' open position' + (n === 1 ? ' there closes' : 's there close')
+        + ', then moves to ' + brokerDisplayName(bf.to) + '. No new entries meanwhile; '
+        + (n === 1 ? 'the open position stays' : 'the open positions stay') + ' fully managed.';
+    } else if (bf && bf.reason === 'next-check') {
+      // The last failure above may tell them to renew this broker's token.
+      brokerNote = 'Moves to ' + brokerDisplayName(bf.to) + ' at its next check'
+        + (tokenTextFailed ? ' — no need to renew the ' + onB + ' token.' : '.');
+    } else if (bf && bf.reason === 'mtf') {
+      brokerNote = 'Stays on ' + onB + ': it is set to MTF, which ' + brokerDisplayName(bf.to) + ' does not offer. Edit it and choose CNC to move it.';
+    } else if (bf && bf.reason === 'unsupported') {
+      brokerNote = 'Stays on ' + onB + ': ' + brokerDisplayName(bf.to) + ' cannot run algos yet.';
+    } else if (job.brokerMovedFrom && job.brokerMovedAt && Date.now() - new Date(job.brokerMovedAt).getTime() < 24 * 3600 * 1000) {
+      brokerNote = 'Moved from ' + brokerDisplayName(job.brokerMovedFrom) + ' to ' + onB + ' with your broker switch.';
+    }
+    const brokerLine = brokerNote
+      ? '<div class="ra-sub" style="margin-top:6px;color:var(--' + (bf ? 'yellow' : 'muted') + ')">' + escapeHtml(brokerNote) + '</div>' : '';
+    return '<div class="' + cardCls + '">' + head + enforced + stats + scanLine + brokerLine + chipsHtml + alert + lastLine + '</div>';
   }).join('');
 }
 
