@@ -850,6 +850,12 @@
     table{min-width:760px}
     .stock-row,.stock-row-header{grid-template-columns:24px minmax(160px,1fr) 86px 112px 92px;min-width:650px}
   }
+  /* Under 360px wide (small phones, or Android's larger "Display size") the
+     broker button ran under the theme toggle and a tap on its right end flipped
+     the theme instead (2026-12-18). The SK mark stays; the word makes room. */
+  @media (max-width:359px){
+    .brand-copy{display:none}
+  }
   @media (max-width:560px){
     #titlebar{gap:8px}
     .theme-toggle-label{display:none}
@@ -2857,6 +2863,14 @@ function showBrokerLoginResult() {
         ? '<span style="color:var(--green)">' + name + ' connected — token is active for today. Nothing else to do.</span>'
         : '<span style="color:var(--red)">' + name + ' login failed: ' + escapeHtml(q.get('message') || 'unknown error') + '</span>';
     }
+    // A FAILURE IS SAID WHERE THE USER LANDS (2026-12-18). The two boxes above
+    // sit in the old Settings block that is never shown, so a failed Kite or
+    // FYERS login came back to a page that said nothing at all. (Success needs
+    // no dialog: the header chip turns green.)
+    if (!ok) {
+      const why = q.get('message') || 'unknown error';
+      setTimeout(() => alert(name + ' login did not finish: ' + why), 0);
+    }
     window.history.replaceState({}, document.title, window.location.pathname);
     // Pull fresh token statuses so the sidebar/header flip to green immediately
     // instead of waiting for the next poll.
@@ -4141,12 +4155,21 @@ async function startBrokerDailyLogin(broker) {
   try {
     const c = cfg();
     if (msg) msg.innerHTML = '<span style="color:var(--muted)">Opening secure ' + escapeHtml(brokerName) + ' login...</span>';
+    // The login runs on the key + secret the SERVER holds; the shared field is
+    // only this browser's copy, and a phone that never opened the wizard has
+    // none - the old field-only check stopped the login there, silently.
+    const srv = (latestBrokerTokenStatuses && latestBrokerTokenStatuses[broker]) || null;
     if (c.brokerClientSecret) {
       if (msg) msg.innerHTML = '<span style="color:var(--muted)">Saving ' + escapeHtml(brokerName) + ' API key and secret...</span>';
       const ok = await saveDailyLoginBrokerCredentials(broker, { requireSecret: true });
       if (!ok) return;
-    } else if (!c.dhanClient) {
-      if (msg) msg.innerHTML = '<span style="color:var(--red)">Paste ' + escapeHtml(brokerName) + ' API key first.</span>';
+    } else if (srv && srv.canLoginRenew === false) {
+      // No secret on the box: the login route could only answer with a bare
+      // error page. Ask for what is missing, where it is typed.
+      openBrokerTokenStep(brokerName + ' needs its API key and API secret saved on your box before the daily login. Paste both, then press Continue.', broker);
+      return;
+    } else if (!c.dhanClient && !(srv && srv.clientId)) {
+      openBrokerTokenStep('Paste your ' + brokerName + ' API key and API secret first.', broker);
       return;
     }
     window.location.href = apiUrl('/broker/' + broker + '/login');
@@ -4192,6 +4215,7 @@ async function saveFreshDhanTokenNow() {
 
   if (!c.dhanClient || !c.dhanToken) {
     msg.innerHTML = '<span style="color:var(--red)">Paste Dhan Client ID and fresh access token first.</span>';
+    brokerWizNote('<span style="color:var(--red)">Paste the Dhan Client ID and a fresh access token first: press Back.</span>');
     const tokenEl = document.getElementById('dhan-token');
     if (tokenEl) tokenEl.focus();
     return;
@@ -4200,34 +4224,61 @@ async function saveFreshDhanTokenNow() {
   msg.innerHTML = '<span style="color:var(--muted)">Saving fresh Dhan token directly...</span>';
   try {
     await saveFreshBrokerTokenFromFields(c, msg, 'Fresh Dhan token saved.');
+    brokerWizNote('<span style="color:var(--green)">Fresh Dhan token saved. Press Done.</span>');
     loadDhanTokenStatus();
     verifyBrokerNow('dhan');    // saved is not connected - prove it with a real read
   } catch (err) {
     msg.innerHTML = '<span style="color:var(--red)">' + escapeHtml(err.message || 'Could not save fresh Dhan token') + '</span><br><span style="color:var(--yellow)">Generate a fresh token in Dhan HQ, paste it above, then click Save Fresh Dhan Token.</span>';
+    brokerWizNote('<span style="color:var(--red)">' + escapeHtml(err.message || 'Could not save fresh Dhan token') + '</span>');
   }
 }
 
+// A server message as a sentence, so a next sentence can follow it.
+function asSentence(text) {
+  const t = String(text || '').trim();
+  return /[.!?]$/.test(t) ? t : t + '.';
+}
+
+// The wizard's own message line, when the wizard is what the user is looking
+// at - the Settings line at the foot of the page is out of sight on a phone.
+function brokerWizNote(html) {
+  const wiz = document.getElementById('wiz-3-msg');
+  if (!wiz || document.getElementById('broker-wizard')?.style.display === 'none') return;
+  wiz.innerHTML = html; wiz.style.display = 'block';
+}
+
+// DHAN RENEWS ITS OWN STORED TOKEN ON THE SERVER (2026-12-18). The browser
+// needs no copy of the token - the old check for one (kept only by the browser
+// that first pasted it, never a phone) is what made "Renew Token" do nothing
+// on a phone. Dhan only extends a token that is still alive, so a refusal
+// opens the paste step with Dhan's own words; the card and the header chip
+// show the outcome either way.
+let _dhanRenewing = false;
 async function autoRenewDhanTokenNow() {
-  const c = cfg();
+  if (_dhanRenewing) return;
+  _dhanRenewing = true;
   const msg = document.getElementById('settings-msg');
-  if (!msg) return;
-
-  if (!c.dhanClient || !c.dhanToken) {
-    msg.innerHTML = '<span style="color:var(--red)">Paste Dhan Client ID and current access token first.</span>';
-    const tokenEl = document.getElementById('dhan-token');
-    if (tokenEl) tokenEl.focus();
-    return;
-  }
-
-  msg.innerHTML = '<span style="color:var(--muted)">Trying Dhan auto-renew...</span>';
+  const busy = [document.getElementById('header-token-renew'), document.querySelector('#bp-action-btn button')].filter(Boolean);
+  const labels = busy.map(x => x.textContent);
+  busy.forEach(x => { x.disabled = true; x.textContent = 'Renewing...'; });
+  if (msg) msg.innerHTML = '<span style="color:var(--muted)">Trying Dhan auto-renew...</span>';
   try {
     const res = await api('/broker/renew-token', { broker: 'dhan' });
-    if (!res.ok) throw new Error(res.error || 'Dhan token renewal failed');
-    msg.innerHTML = '<span style="color:var(--green)">Dhan token auto-renewed successfully.</span>';
-    loadDhanTokenStatus();
+    if (!res.ok) {
+      if (msg) msg.innerHTML = '';
+      openBrokerTokenStep(asSentence(res.error || 'Dhan did not renew the token') + ' Paste a fresh token, then press Continue.', 'dhan');
+      return;
+    }
+    if (msg) msg.innerHTML = '<span style="color:var(--green)">Dhan token auto-renewed successfully.</span>';
     refreshAlgoScheduleStatus();
   } catch (err) {
-    msg.innerHTML = '<span style="color:var(--red)">' + escapeHtml(err.message || 'Dhan auto-renew failed') + '</span><br><span style="color:var(--yellow)">Auto-renew works only before the current token expires. If it is expired, generate a fresh token in Dhan HQ, paste it above, then click Save Fresh Dhan Token.</span>';
+    // no answer from the box (network / lock) - nothing to paste, just say so
+    if (msg) msg.innerHTML = '<span style="color:var(--red)">' + escapeHtml(err.message || 'Dhan auto-renew failed') + '</span>';
+    alert('Could not renew the Dhan token: ' + (err.message || 'no answer from your box') + '\nCheck your internet and try again.');
+  } finally {
+    _dhanRenewing = false;
+    busy.forEach((x, i) => { x.disabled = false; x.textContent = labels[i]; });
+    await loadDhanTokenStatus();   // the card and the header redraw from the server's answer
   }
 }
 
@@ -4283,15 +4334,17 @@ async function renewSelectedBrokerToken() {
     return;
   }
 
-  if (!c.dhanClient || (!c.dhanToken && broker === 'dhan')) {
-    msg.innerHTML = '<span style="color:var(--red)">Paste Client ID and fresh ' + escapeHtml(brokerDisplayName(broker)) + ' token first.</span>';
-    const tokenEl = document.getElementById('dhan-token');
-    if (tokenEl) tokenEl.focus();
+  // Dhan renews the token the SERVER holds - no local copy needed (see
+  // autoRenewDhanTokenNow), so it goes before the local-field check.
+  if (broker === 'dhan') {
+    await autoRenewDhanTokenNow();
     return;
   }
 
-  if (broker === 'dhan') {
-    await autoRenewDhanTokenNow();
+  if (!c.dhanClient) {
+    msg.innerHTML = '<span style="color:var(--red)">Paste Client ID and fresh ' + escapeHtml(brokerDisplayName(broker)) + ' token first.</span>';
+    const tokenEl = document.getElementById('dhan-token');
+    if (tokenEl) tokenEl.focus();
     return;
   }
 
@@ -4382,12 +4435,21 @@ async function fyersLogin() {
   if (el) el.innerHTML = '<span class="spinner"></span> Opening FYERS login...';
   try {
     const res = await api('/fyers/login-url', { appId, secretKey: secret, redirectUri: fyersCallbackUrl() });
-    if (!res.ok) throw new Error(res.error || 'Could not start login');
-    const win = window.open(res.url, '_blank', 'noopener');
-    if (el) el.innerHTML = win
-      ? '<span style="color:var(--green)">Log in to FYERS in the new tab — you will come back here already connected.</span>'
-      : '<span style="color:var(--yellow)">Pop-up blocked. Allow pop-ups for this page and click Login to FYERS again.</span>';
-  } catch (err) { if (el) el.innerHTML = '<span style="color:var(--red)">' + err.message + '</span>'; }
+    if (!res.ok) {
+      if (el) el.innerHTML = '';
+      openBrokerTokenStep(String(res.error || 'Could not start the FYERS login.'), 'fyers');
+      return;
+    }
+    // SAME TAB, the shape of the Kite login (2026-12-18). A tab opened AFTER
+    // waiting for the server is a pop-up to a phone, refused without a word
+    // (the "Pop-up blocked" note sat in a box that is never shown). FYERS
+    // brings the user back here with ?fyers_login=..., which
+    // showBrokerLoginResult() reports.
+    window.location.href = res.url;
+  } catch (err) {
+    if (el) el.innerHTML = '<span style="color:var(--red)">' + escapeHtml(err.message) + '</span>';
+    alert('Could not start the FYERS login: ' + (err.message || 'no answer from your box'));
+  }
 }
 async function loadFyersStatus() {
   const el = document.getElementById('fyers-status');
@@ -4584,6 +4646,77 @@ function brokerLoginFn(b) {
   return { zerodha: startZerodhaLogin, fyers: fyersLogin, upstox: startUpstoxLogin, angelone: renewSelectedBrokerToken }[b];
 }
 
+// ---- THE BROKER BUTTON WORKS FROM ANY PAGE, ON A PHONE TOO (2026-12-18) ----
+// Owner: "Broker login in header in mobile doesnt work". The header button had
+// its own copy of the card's action, ran Settings-page code and wrote the
+// outcome into the Settings page - out of sight whenever it is pressed from
+// anywhere else - and each broker failed its own silent way: Dhan looked for
+// a copy of the token that only the browser which first pasted it keeps
+// (never a phone); FYERS asked for a renewal FYERS does not offer; Angel One's
+// MPIN popup opened inside the hidden Settings page. Now ONE action per broker
+// and state serves the card's button and the header's, and every outcome is
+// shown where the user is looking.
+function brokerCardAction(b) {
+  if (DAILY_LOGIN[b]) return brokerLoginFn(b);
+  return brokerStatusOf(b).raw === 'near-expiry' ? autoRenewDhanTokenNow : openBrokerTokenStep;
+}
+
+// Settings > Broker, opened: the home of every broker outcome.
+function showBrokerCard() {
+  if (!document.getElementById('page-settings')?.classList.contains('active')) goPage('settings');
+  const row = document.getElementById('conn-broker');
+  if (row) row.classList.add('open');
+  return row;
+}
+
+function tokenStepReason(b) {
+  const st = brokerStatusOf(b);
+  const name = brokerDisplayName(b);
+  if (st.raw === 'auth-failed') return name + ' refused the saved token' + (st.verifyError ? ' (' + st.verifyError + ')' : '') + '. Paste a fresh one, then press Continue.';
+  if (st.raw === 'expired') return 'Your ' + name + ' token has expired. Paste a fresh one, then press Continue.';
+  if (st.raw === 'renew-failed') return 'Your box could not renew the ' + name + ' token. Paste a fresh one, then press Continue.';
+  if (st.raw === 'missing' || !st.raw) return 'No ' + name + ' token is saved on your box. Paste one, then press Continue.';
+  return 'Your ' + name + ' token needs replacing. Paste a fresh one, then press Continue.';
+}
+
+// The broker card opened straight at the paste step, with the reason above
+// the boxes: the one place a dead token - or a key that never reached the box - can
+// be put right. (The card's "Save fresh token" used to read a paste box that
+// is hidden whenever the card is showing.) `broker` names whose credentials
+// are meant; when the card shows another broker, the reason is just said.
+function openBrokerTokenStep(reason, broker) {
+  const b = currentBroker();
+  const text = (typeof reason === 'string' && reason.trim()) ? reason.trim() : tokenStepReason(b);
+  if (broker && broker !== b) { alert(text); return; }
+  showBrokerCard();
+  // The reason is the step's lead line - above the boxes, so a phone keyboard
+  // never covers it - and renderBrokerWizard() keeps it through every redraw
+  // until the user moves on (brokerWizGo / Edit / Done / later).
+  _brokerWizReason = { b, text };
+  _brokerWizForce = true; brokerWizStep = 2; renderBrokerSection();
+  // The client ID / API key is not secret and the box holds it: a phone has no
+  // copy in the box, and the save on the next step needs it.
+  const srv = latestBrokerTokenStatuses && latestBrokerTokenStatuses[b];
+  const idEl = document.getElementById(b === 'fyers' ? 'fyers-app-id' : 'dhan-client');
+  if (idEl && !String(idEl.value || '').trim() && srv && srv.clientId) idEl.value = srv.clientId;
+  try { document.getElementById('broker-wizard')?.scrollIntoView({ block: 'center' }); } catch (e) {}
+}
+
+// The header's broker button: the card's own action for the broker the
+// SERVER trades on. Dhan and Angel One answer ON the card (renew / MPIN
+// popup), so the card comes up first; Kite, FYERS and Upstox leave for the
+// broker's own login and come back with the answer.
+function renewHeaderBrokerToken() {
+  const b = serverActiveBroker || currentBroker();
+  if (b === 'dhan' || b === 'angelone') {
+    const row = showBrokerCard();
+    // centred: the top edge can sit under a pinned banner
+    try { if (row) row.scrollIntoView({ block: 'center' }); } catch (e) {}
+  }
+  const act = brokerCardAction(b);
+  if (act) act();
+}
+
 // Self-heal a poisoned selection once broker statuses are known: if the
 // current broker has NO credentials but another does, the user is looking at
 // an empty wizard they never wanted - move to the configured broker. Runs
@@ -4622,6 +4755,7 @@ function adoptServerActiveBroker() {
 
 let brokerWizStep = 1;
 let _brokerWizForce = false;      // "Set up" from the switcher re-opens the wizard
+let _brokerWizReason = null;      // { b, text } - why openBrokerTokenStep() opened the paste step
 // "I'll do this later", per broker. The wizard stops FORCING itself open, but
 // the broker does NOT change - the old escape hopped you to another broker,
 // which is what desynced the header from the card.
@@ -4642,6 +4776,7 @@ function renderBrokerSection() {
 // ---------- wizard ----------
 function brokerWizGo(d) {
   const last = 3;
+  _brokerWizReason = null;          // moving on: the paste-step reason has done its job
   // Step 1 is the IP whitelist and it is a REQUIRED acknowledgement: without
   // the IP approved at the broker every later step fails confusingly.
   if (d > 0 && brokerWizStep === 1 && !document.getElementById('wiz-ip-done')?.checked) {
@@ -4664,6 +4799,7 @@ function brokerWizSkip() {
     if (c.dhanClient || c.dhanToken || c.brokerAccountId) saveBrokerCredsFromWizard();
   } catch (e) { /* never block the exit */ }
   _brokerWizForce = false;
+  _brokerWizReason = null;
   brokerWizStep = 1;
   // "Later" means STOP SHOWING ME THIS — not "move me to another broker".
   // The old dead-end escape hopped the local selection to any configured
@@ -4696,9 +4832,14 @@ function renderBrokerWizard() {
   const titles = { 1: 'Whitelist your IP at ' + name, 2: 'Connect ' + name, 3: daily ? 'Log in to ' + name : 'Verify ' + name };
   document.getElementById('wiz-title').textContent = titles[brokerWizStep];
   // step 1
-  document.getElementById('wiz-1-lead').textContent = b === 'fyers'
+  // Opened by openBrokerTokenStep(): the lead says WHY (token expired, the
+  // broker's refusal...) in place of the first-time text.
+  const why = (_brokerWizForce && _brokerWizReason && _brokerWizReason.b === b) ? _brokerWizReason.text : '';
+  const lead1 = document.getElementById('wiz-1-lead');
+  lead1.textContent = why || (b === 'fyers'
     ? 'Create an app at myapi.fyers.in, then paste its App ID and Secret. You only do this once.'
-    : 'Paste the API credentials from your ' + name + ' developer account. You only do this once.';
+    : 'Paste the API credentials from your ' + name + ' developer account. You only do this once.');
+  lead1.style.color = why ? 'var(--yellow)' : '';
   const fy = document.getElementById('wiz-fyers-fields');
   if (fy) fy.style.display = b === 'fyers' ? 'block' : 'none';
   const hint = document.getElementById('wiz-1-hint');
@@ -4754,7 +4895,7 @@ function renderBrokerWizard() {
   // footer
   document.getElementById('wiz-back').style.visibility = brokerWizStep === 1 ? 'hidden' : 'visible';
   const next = document.getElementById('wiz-next');
-  if (brokerWizStep === 3) { next.textContent = 'Done'; next.disabled = false; next.onclick = () => { _brokerWizForce = false; renderBrokerSection(); }; }
+  if (brokerWizStep === 3) { next.textContent = 'Done'; next.disabled = false; next.onclick = () => { _brokerWizForce = false; _brokerWizReason = null; renderBrokerSection(); }; }
   else {
     next.textContent = 'Continue';
     next.onclick = () => brokerWizGo(1);
@@ -5092,10 +5233,8 @@ function renderBrokerPane() {
     const btn = document.createElement('button');
     btn.className = 'btn btn-primary btn-sm'; btn.type = 'button';
     btn.textContent = daily || (expiring ? 'Renew token' : 'Save fresh token');
-    btn.onclick = () => {
-      const f = daily ? brokerLoginFn(b) : (expiring ? renewHeaderBrokerToken : saveFreshDhanTokenNow);
-      if (f) f();
-    };
+    // the same action the header button runs (brokerCardAction)
+    btn.onclick = () => { const f = brokerCardAction(b); if (f) f(); };
     actB.appendChild(btn);
   } else act.style.display = 'none';
   // Reference rows — read-only values, Edit reopens the wizard at step 1.
@@ -5115,7 +5254,7 @@ function renderBrokerPane() {
   const con = brokerConsole(b);
   document.getElementById('bp-links').innerHTML = con ? '<a href="#" onclick="openBrokerConsole();return false;">' + escapeHtml(con.name) + ' \u2197</a>' : '';
 }
-function editBrokerCreds() { _brokerWizForce = true; brokerWizStep = 1; renderBrokerSection(); }
+function editBrokerCreds() { _brokerWizForce = true; _brokerWizReason = null; brokerWizStep = 1; renderBrokerSection(); }
 
 // After any save/login: run a real authenticated read NOW and show the
 // broker's own answer at the surface in use. This is what turns "saved" into
@@ -5526,12 +5665,8 @@ function renderHeaderBrokerTokenStatus(statuses) {
   renewBtn.textContent = broker === 'zerodha' ? 'Kite Login' : broker === 'upstox' ? 'Upstox Login' : 'Renew Token';
 }
 
-function renewHeaderBrokerToken() {
-  const broker = serverActiveBroker || document.getElementById('broker-select')?.value || 'dhan';
-  if (broker === 'zerodha') return startZerodhaLogin();
-  if (broker === 'upstox') { alert('Upstox is coming soon. Please select another broker for now.'); return; }
-  return renewSelectedBrokerToken();
-}
+// renewHeaderBrokerToken() lives beside brokerCardAction(): one action for the
+// header and the broker card.
 
 function renderDhanTokenStatus(status) {
   const el = document.getElementById('dhan-token-status');
