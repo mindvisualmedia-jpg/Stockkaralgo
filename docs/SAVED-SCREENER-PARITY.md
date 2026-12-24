@@ -1,7 +1,9 @@
 # Saved-screener parity with stockkar.in
 
 **Goal:** a saved Stocklab screener gives Stockkar Algo exactly the stocks the website shows.
-**Status (2026-09-08):** 71 of the owner's 71 saved screeners produce a byte-identical query.
+**Status (2026-12-24, site commit b1b6579):** 412 of 412 cases produce the site's own query: the
+owner's 71 saved items, 246 screens covering every card and setting, and each of the 95 cards on
+its own.
 
 ## How it works
 
@@ -12,32 +14,51 @@ config (`GET /api/saved-filter/slug/<id>`) and its **frontend** translates that 
 | Site layer | File on the site (read-only for us) | Our port |
 |---|---|---|
 | config → fetch args | `stockkar-app/app/(main)/stocklab/global-filter/page.jsx` `buildFetchArgsFromFilters` + the state path | `savedfilter-query.js` `buildFetchArgsFromFilters` |
+| the cards of the nightly tables → `fund` / `tech` / `vol` | `GlobalFilter/fundamentals`, `technical`, `volume` (`*Registry.mjs`, `*State.mjs`) | `savedfilter-cards.js` |
 | fetch args → query params | `stockkar-app/app/components/Services/FetchStocks.js` | `savedfilter-query.js` `fetchStocksParams` |
 
-`server.js` `/saved-filter-stocks` feeds the port the same three inputs the page uses:
+`server.js` `/saved-filter-stocks` feeds the port the same inputs the page uses:
 
 1. the saved config, with rolling-date descriptors resolved against the live calendars
    (`rollingdates.js`, same rule and same calendars as the site);
-2. the page's **live defaults** — `/api/global-filter/filters/ranges` and the *last* entry of
-   `/api/global-filter/available-quarters` — used for any field a legacy config lacks and
-   **always** for Quarterly EPS Growth (production ignores the saved quarter/range);
-3. `limit`/`offset`.
+2. the page's **live defaults** — `/api/global-filter/filters/ranges` and the *newest* entry of
+   `/api/global-filter/available-quarters` (it lists the newest first) — used for any field a
+   config lacks. Since 2026-12 Quarterly EPS Growth sends the quarter and range it was saved with;
+3. **tonight's answers** (2026-12-24), asked for only by a screener that uses them and kept an hour
+   per login: `/api/global-filter/fundamentals/meta` (the market's own levels),
+   `/technical/meta` (limits of an own number), and the market caps at ranks 100 / 101 / 250 / 251
+   (today's Small / Mid / Large cap edges);
+4. `limit`/`offset`.
 
-Where the checked-out `dev` source of the site differs from **production**, production wins
-(the captured queries are the truth): no Draw-a-Pattern, no advanced near-high `nh_*`,
-score `_start` ranges always sent in historical mode, FYoC groups carry seven segments.
+Where the checked-out `dev` source of the site differs from **production**, production wins.
 
 ## The safety net (Algo side)
 
 * **Unknown-filter guard** (`savedfilter.js`): a screener whose `activeFilters` contains a
   name the port does not handle is **refused** — wizard error + Telegram naming the filter —
   never silently dropped into a wider universe.
+* **Unknown-setting guard** (`savedFilterGaps`, 2026-12-24): the name guard cannot see a new way,
+  series or step on a card it knows. Those are refused by name too, and so is a condition that
+  needs an answer stockkar.in did not send.
+* **A screener that cannot be read is refused** (2026-12-24): deleted, signed out, no longer Pro, or
+  not a Stocklab screener at all (the Rotation page and the old Demand Checker save into the same
+  list). Its missing settings used to pass as "no filters" — nearly the whole market.
+* **stockkar.in's own reason** is shown when it refuses the stocks ("Fundamental filters are a Pro
+  feature"), never "no stocks found".
+* **A refusal leaves nothing on the page** (2026-12-24): the table of the screener loaded before it is
+  cleared, so its "Use in algo" cannot save those stocks under the refused screener's name.
 * **Refresh alerts**: a failed/empty daily basket refresh reaches Telegram once per screener
-  per day, saying the basket was NOT updated.
-* **Parity test** (`savedfilter.parity.test.js`): every fixture in `test/fixtures/savedfilters/`
-  (config + the verbatim query the site sent + that day's live defaults) must match the port.
+  per day, with the reason, saying the basket was NOT updated.
+* **Tests**: `savedfilter.oracle.test.js` holds the port to today's site (every card, every setting,
+  and the site's own tables of levels and steps); `savedfilter.parity.test.js` holds it to the live
+  captures of September; `test/savedfilter.endpoint.test.js` runs the real server against a fake
+  stockkar.in, from the saved screener to the basket and the alert; `test/savedfilter.page.test.js` runs
+  the page's own functions.
 
-## When the site changes or adds a filter — the 10-minute routine
+## When the site changes or adds a filter
+
+**Use the routine at the end of "Re-check 2026-12-24" below.** The steps here need a logged-in
+browser and are kept for a final check by hand.
 
 1. **Add or change the filter on the site** as usual.
 2. **Capture the truth** for one saved screener that uses it. In Chrome, logged in:
@@ -58,10 +79,11 @@ through Chrome in minutes for all screeners at once.
 ## The durable fix (site side, not done — owner's call)
 
 `GET /api/saved-filter/slug/<id>/stocks` on stockkar.in, resolved by the site's own translator
-and returning the same `{count, data}` shape as `/global-filter/stocks`. The Algo already tries
-that exact path **first** (`fetchSavedFilterDirect`), so the day it exists every box switches
-with no Algo release and the port becomes a fallback. Until then the port + this routine keep
-parity, measured rather than assumed.
+and returning the same `{count, data}` shape as `/global-filter/stocks`. The Algo already asks
+that exact path before it translates anything, so the day it exists every box switches with no
+Algo release — also for cards that release does not know — and the port becomes a fallback.
+Until then the port + this routine keep parity, measured rather than assumed. (Until 2026-12-24
+up to 32 more addresses that do not exist were tried as well, one after another, on every load.)
 
 ## Re-check 2026-09-09 — the site shipped its dev branch, parity restored
 
@@ -161,3 +183,59 @@ fetching in stockkar algo" (owner, 2026-10-22).
   Oracle at `222d0c8`: **115 of 115 identical** — the 105 earlier queries did not move.
 * Live: the owner's screen (daily EMA 50, the card's defaults) returns **7 stocks** with the
   Algo's query, as the site showed; 2,145 without the filter.
+
+## Re-check 2026-12-24 — 45 new cards, and changes to the ones we knew
+
+Owner: "I want you to align stocklab all filters as we have launched more filters." Production
+(`stockkar-app` `origin/main` b1b6579, 23 Dec) against the last pin (4726ff7, 17 Nov):
+
+| Site change | What a box on 3.30.9 does |
+|---|---|
+| **35 company figures** (margins, growth, debt, cash flow, valuation, dividend, bank figures) | screen REFUSED by the name guard |
+| **7 technicals** (time above / slope of the EMA, strength vs Nifty, price change, 52-week low, usual daily move, traded value) | REFUSED |
+| **Price vs Delivery**, **Up days vs down days** | REFUSED |
+| **Screener list** (61 lists of the Screeners page inside Stocklab) | REFUSED |
+| **Volume Traces** and **Delivery %** got a new card under the same name | the new settings DROPPED, the old ones left in the config sent instead |
+| Extra checks on **ROE / ROCE / Debt Ratio** ("each of the last 3 years") and **RSI** ("held for 5 sessions") | DROPPED SILENTLY |
+| **Small / Mid / Large cap** open on today's edges | the range of the day it was saved |
+| **Quarterly EPS Growth** sends the saved quarter and range | sent its own: the *oldest* quarter listed, any growth from 1% |
+| Two decimals on every range; **Debt Ratio** 0.5 | rounded to whole numbers: "up to 0.5" became "up to 0" |
+| **Price Near High** at 1% or less | 1% was read as 100% |
+| **EMA Alignment** and averages on the monthly chart | the timeframe DROPPED |
+
+Of the 128 earlier queries, 80 changed at this commit. After the port: **412 of 412 identical**.
+Every `fund` / `tech` / `vol` token the port produced was also accepted by the API's own parsers.
+
+* **New cards need Pro.** The API answers 401 / 403 for `fund`, `tech`, `vol` and `screener` without a
+  signed-in Pro login. The algo's own token is used; `preview=1` is never sent.
+* **Not on Stocklab yet:** the API already has a `pa` (Price Action) parameter. The site offers no
+  card for it, so there is nothing to port; a screen that has one is refused by name.
+* **Switches:** production is built with every new card on and `NEXT_PUBLIC_VOLUME_PLAYS` off (read
+  from the public JavaScript on 24 Dec).
+
+Deliberate differences from the page, all on the side of not trading a wrong list:
+
+1. A screener key the site has retired or not yet offered goes out as saved and the API refuses it
+   ("Unknown screener"). The page ignores it and shows everything else.
+2. A setting the page would read as the card's default, because this release does not know it, is refused.
+3. A pick on the market's own levels is refused on a night they cannot be told apart. The page
+   leaves that condition out.
+
+### The routine now
+
+1. `git -C <stockkar-app> fetch` (read-only for the site).
+2. Run these side by side (about 15 s). Each names every parameter that differs, and exits 1 if any does:
+   ```
+   node scripts/savedfilter-site-oracle.js --site <stockkar-app> --configs <FX>/_new-filters-2026-10.json --configs <FX>/_new-filters-2026-11.json
+   node scripts/savedfilter-site-oracle.js --site <stockkar-app> --no-real --configs <FX>/_new-filters-2026-12.json
+   node scripts/savedfilter-site-oracle.js --site <stockkar-app> --no-real --bare
+   node scripts/savedfilter-site-oracle.js --site <stockkar-app> --ref 20b89e9 --captured
+   ```
+   `<FX>` = `test/fixtures/savedfilters`. `--bare` ticks each card with nothing saved; the last one proves
+   the script itself against the live captures of September.
+3. Port what differs, add screens for a new card to a `_new-filters-*.json`, re-run until 0 differ.
+4. Re-pin: run the first three with `--pin <file>` and put their `queries` together in
+   `_oracle-queries.json` (with `siteRef`, `catalog` and `tables`, which are the same in all three).
+   `savedfilter.oracle.test.js` then names any figure, way, series or step the port has wrong.
+5. What the API answers "tonight" is `_site-meta.json`. Some of its numbers are altered on purpose, so a
+   port that used its built-in ones would be caught. Refresh it when the API's registry changes.

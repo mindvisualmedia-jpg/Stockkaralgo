@@ -124,26 +124,18 @@ Response — array:
 }]
 ```
 
-### 2b. Get a filter's matching stocks — `fetchSavedFilterStocks` (`server.js:4464`)
-Tries, in order (id = slug or numeric id):
+### 2b. Get a filter's definition — `/saved-filter-stocks`
 ```
-GET /api/saved-filter/slug/{id}/stocks?include_technicals=true
-GET /api/saved-filter/{id}/stocks?include_technicals=true
-GET /api/saved-filter/stocks/{id}?include_technicals=true
-GET /api/saved-filter/saved/{id}/stocks?include_technicals=true
-GET /api/custom-filter/{id}/stocks?include_technicals=true      (+ slug/ , stocks/ variants)
+GET /api/saved-filter/slug/{slug}
 ```
+Returns `{ id, name, subtitle, type, filters, created_at, user_id }`. 401 signed out, 403 not
+Pro, 404 deleted: refused with that reason since 2026-12-24, never read as "no filters".
 
-### 2c. Get a filter's definition (metadata) — fallback when /stocks misses (`server.js:4486`)
-```
-GET /api/saved-filter/slug/{id}
-GET /api/saved-filter/{id}
-GET /api/custom-filter/slug/{id}
-GET /api/custom-filter/{id}
-```
-Returns `{ id, name, subtitle, type, filters, created_at, slug, user_id }`.
-If only the definition resolves, Stockkaralgo runs the `filters` itself (TV
-scanner / local resolver, `/saved-filter-stocks`, `server.js:9434`).
+### 2c. Get a filter's matching stocks
+There is **no** address for this. Stockkaralgo translates the definition into
+`GET /api/global-filter/stocks?...` as the site's own page does: see
+[SAVED-SCREENER-PARITY.md](SAVED-SCREENER-PARITY.md). It asks one address first, in case the site
+offers it one day (404 today): `GET /api/saved-filter/slug/{slug}/stocks?include_technicals=true`.
 
 ### 2d. Mutations (API source — not currently called by Stockkaralgo)
 | Action | Endpoint | Body |

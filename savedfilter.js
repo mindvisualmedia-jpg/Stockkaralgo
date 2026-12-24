@@ -22,4 +22,20 @@ function unknownSavedFilterNames(activeFilters, handled = HANDLED_FILTER_NAMES) 
     .filter(n => n && !handled.includes(n));
 }
 
-module.exports = { unknownSavedFilterNames, HANDLED_FILTER_NAMES };
+// Is this saved item a Stocklab screener at all (2026-12-24)? null, or why not in words
+// that follow the screener's name. The Rotation page and the old Demand Checker save into
+// the same list on stockkar.in, which hides both from Stocklab. An item with no list of
+// cards, and nothing set on the cards every screen starts with, holds no condition:
+// translated, it is nearly the whole market.
+const OTHER_PAGES = { 'Rotation Filter': 'the Rotation page', 'Demand Filter': 'the Demand Checker' };
+const STARTING_SETTINGS = ['marketCapRange', 'marketCapSize', 'selectedBaskets', 'selectedIndustries', 'swingUniverse', 'closePriceRange', 'stockExchange'];
+function notAStocklabScreener(item) {
+  const page = OTHER_PAGES[item && item.type];
+  if (page) return 'was saved on ' + page + ' of stockkar.in, not on Stocklab';
+  const f = item && item.filters;
+  if (!f || typeof f !== 'object' || Array.isArray(f)) return 'came back without its filters';
+  if (!Array.isArray(f.activeFilters) && !STARTING_SETTINGS.some(k => f[k] !== undefined && f[k] !== null)) return 'has no Stocklab filters in it';
+  return null;
+}
+
+module.exports = { unknownSavedFilterNames, notAStocklabScreener, HANDLED_FILTER_NAMES };

@@ -3159,6 +3159,10 @@ async function fetchSavedFilterStocks() {
   const sta = document.getElementById('fetch-status');
   btn.innerHTML = 'Fetching...'; btn.disabled = true;
   sta.innerHTML = '<span class="spinner"></span> Loading stocks from saved filter...';
+  // The last screener's table goes first, as on the other tabs (2026-12-24). It stayed
+  // when this one was refused, and its "Use in algo" saves the stocks loaded LAST under
+  // the screener chosen NOW: the refused screener's name on another screener's stocks.
+  clearLoadedScreener();
 
   // Check if user has saved a custom URL for this screener
   const savedUrl = getSavedScreenerUrl();
@@ -3168,7 +3172,7 @@ async function fetchSavedFilterStocks() {
       const res = await api('/fetch-direct-url', { token: c.skToken, url: savedUrl });
       if (!res.ok) throw new Error(res.error || 'Failed');
       const stocks = res.data || [];
-      sta.innerHTML = `<span style="color:var(--green)"> ${stocks.length} stocks from "${filterName}" (exact match)</span>`;
+      sta.innerHTML = `<span style="color:var(--green)"> ${stocks.length} stocks from "${escapeHtml(filterName)}" (exact match)</span>`;
       if (stocks.length) {
         window._fetchedStocks = stocks;
         currentScreenerSourceMeta = { source: 'saved', name: filterName, slug: filterId, filterId: filterId, via: 'direct-url' };
@@ -3180,7 +3184,7 @@ async function fetchSavedFilterStocks() {
         sta.innerHTML = '<span style="color:var(--yellow)">No stocks found</span>';
       }
     } catch(e) {
-      sta.innerHTML = `<span style="color:var(--red)"> ${e.message}</span>`;
+      sta.innerHTML = `<span style="color:var(--red)"> ${escapeHtml(e.message)}</span>`;
     }
     btn.innerHTML = 'Fetch Screener'; btn.disabled = false;
     return;
@@ -3200,7 +3204,7 @@ async function fetchSavedFilterStocks() {
       return;
     }
 
-    sta.innerHTML = `<span style="color:var(--green)"> ${stocks.length} stocks from "${filterName}"</span>`;
+    sta.innerHTML = `<span style="color:var(--green)"> ${stocks.length} stocks from "${escapeHtml(filterName)}"</span>`;
 
     // Store and render results
     window._fetchedStocks = stocks;
@@ -3214,11 +3218,17 @@ async function fetchSavedFilterStocks() {
     // (after the return above); its market_cap/100 line wrongly suggested lakhs
     // and misled the market-cap filter build. Rows are in CRORES.
   } catch(e) {
-    sta.innerHTML = `<span style="color:var(--red)"> ${e.message}</span>`;
+    sta.innerHTML = `<span style="color:var(--red)"> ${escapeHtml(e.message)}</span>`;
     console.error('[FETCH SAVED STOCKS ERROR]', e);
   }
 
   btn.innerHTML = 'Fetch Screener'; btn.disabled = false;
+}
+
+function clearLoadedScreener() {
+  screenerData = [];
+  window._fetchedStocks = [];
+  document.getElementById('screener-result').innerHTML = '';
 }
 
 function renderSavedStocksTable(stocks, filterName) {

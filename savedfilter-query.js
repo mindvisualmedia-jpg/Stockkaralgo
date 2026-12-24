@@ -12,16 +12,19 @@
 // every saved screener's real config + the verbatim query the site sent for it.
 //
 // Rules of the port:
-//   * mirror the site's code path, including its quirks (Math.floor on ranges,
+//   * mirror the site's code path, including its quirks (two decimals on ranges,
 //     latest-vs-historical demand mode, "Prev Price" -> close_price_*, names the
 //     site silently ignores stay ignored - "Close Price", "TTM-PE Comparison",
 //     "Consolidation Point - Daily" have no branch on the site either);
 //   * where the checked-out `dev` source and the PRODUCTION capture disagree,
 //     production wins (FYoC groups carry no trailing relationship segment);
 //   * rolling-date descriptors are resolved by the caller (rollingdates.js)
-//     against the same calendars the site uses, before this runs.
+//     against the same calendars the site uses, before this runs;
+//   * the cards of the nightly tables (December 2026: company figures, new
+//     technicals, Play With Volume) are in savedfilter-cards.js.
 //
 // Read-only with respect to stockkar.in: nothing here changes the site.
+const cards = require('./savedfilter-cards');
 
 // ---- page.jsx constants -----------------------------------------------------
 const LEGACY_FILTER_NAME_MAP = {
@@ -87,10 +90,10 @@ const DEMAND_FILTER_CONFIG = [
 // but silently ignores (a screener using only those is still fully understood).
 const HANDLED_FILTER_NAMES = [
   'Market Cap', 'Basket', 'Sector', 'Exchange', 'Prev Price', 'PE Ratio', 'ROE', 'ROCE', 'Debt Ratio',
-  'Big Player Score', 'Growth Score', 'Momentum Score', 'Delivery %', '% Within EMA', '% Within SMA',
+  'Big Player Score', 'Growth Score', 'Momentum Score', '% Within EMA', '% Within SMA',
   'EMA above EMA', 'SMA above SMA', 'EMA Price Crossover', 'SMA Price Crossover', 'EMA Crossover', 'SMA Crossover',
   'RSI 14', 'RSI', 'Fearless Indicator', 'Pivot', 'EMA Alignment', 'Price Near High', 'Your Date, Your Volume',
-  'Volume Traces', 'Quarterly EPS Growth', 'Form Your Own Candle', 'Form Your Own Candle - Daily',
+  'Quarterly EPS Growth', 'Form Your Own Candle', 'Form Your Own Candle - Daily',
   'Form Your Own Candle - Weekly', 'Form Your Own Candle - Monthly',
   // the draw-a-pattern group added to Stocklab by 2026-09-09
   'Form Your Own Chart - Daily', 'Form Your Own Chart - Weekly', 'Form Your Own Chart - Monthly',
@@ -101,6 +104,8 @@ const HANDLED_FILTER_NAMES = [
   'Consolidation - Monthly', 'Consolidation – Daily', 'Consolidation – Weekly', 'Consolidation – Monthly',
   'Golden Valuation', 'Performance Meter', 'Growth Compounder Meter', 'Near Term Growth Meter',
   'Public', 'FII', 'DII', 'Promoter',
+  // the nightly tables and the screener library, on Stocklab by 2026-12-23
+  ...cards.FUND_NAMES, ...cards.TECH_NAMES, ...cards.VOL_NAMES, 'Screener list',
   ...Object.keys(LEGACY_FILTER_NAME_MAP),
   // carried by real saved filters, no branch on the site -> ignored there and here
   'Close Price', 'TTM-PE Comparison', 'Consolidation Point - Daily', 'Consolidation Point - Weekly', 'Consolidation Point - Monthly',
@@ -252,9 +257,47 @@ function endsBelowHigh(points) {
   const level = shapeEndLevel(points);
   return level != null && level < BREAKOUT_MIN_END_LEVEL;
 }
-function normalizeFallPctForApi(value) {
-  const numeric = Math.max(0, Number(value) || 0);
-  return numeric > 1 ? numeric / 100 : numeric;
+// ---- numbers as the cards send them (the site's filterKitModel.mjs, 2026-12) --------
+// Range ends keep two decimals, the low end rounded down and the high end up, so a
+// company sitting exactly on the edge stays in.
+function rangeLo(v) { const n = Number(v); return Number.isFinite(n) ? Math.floor(n * 100 + 1e-6) / 100 || 0 : v; }
+function rangeHi(v) { const n = Number(v); return Number.isFinite(n) ? Math.ceil(n * 100 - 1e-6) / 100 || 0 : v; }
+function clampNum(v, { min = -Infinity, max = Infinity, int = false, fallback = null } = {}) {
+  const n = v === '' || v == null ? NaN : Number(v);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, int ? Math.round(n) : n)) || 0 : fallback;
+}
+function orderPair(lo, hi) {                         // "70 to 30" is read as 30 to 70
+  if (lo === '' || lo == null || hi === '' || hi == null) return [lo, hi];
+  return Number(lo) > Number(hi) ? [hi, lo] : [lo, hi];
+}
+// The newest "YYYYMM vs YYYYMM" of /available-quarters, whatever order it comes in.
+function newestQuarter(options) {
+  return (Array.isArray(options) ? options : []).map((o) => String((o && o.key) || (typeof o === 'string' ? o : '')))
+    .filter((k) => /^\d{6}\s*vs\s*\d{6}$/.test(k.trim())).reduce((a, b) => (b > a ? b : a), '');
+}
+function epsOf(saved, defaults) {                    // { quarter, range } of Quarterly EPS Growth, or null
+  const live = defaults && defaults.ranges && defaults.ranges.eps_growth;
+  const quarter = saved.quarterlyEpsQuarter ? String(saved.quarterlyEpsQuarter) : defaults && defaults.latestQuarter;
+  const range = Array.isArray(saved.quarterlyEpsRange) && saved.quarterlyEpsRange.length === 2
+    ? saved.quarterlyEpsRange.map((v) => Math.max(0, Number(v) || 0)) : (Array.isArray(live) ? live : null);
+  return quarter && range ? { quarter, range } : null;
+}
+// Small / Mid / Large cap: the card saves the size, and the page opens it on today's
+// edges - the market caps at ranks 100, 101, 250 and 251 ({ r100, r101, r250, r251 }).
+const CAP_ORDER = ['small', 'mid', 'large'];
+const MCAP_MAX = 3000000;
+function capSizeOf(v) {                              // one unbroken run of sizes, or []
+  const run = CAP_ORDER.filter((k) => Array.isArray(v) && v.includes(k));
+  return run.length === 2 && !run.includes('mid') ? [] : run;
+}
+function capCutsOk(cuts) {
+  const v = ['r100', 'r101', 'r250', 'r251'].map((k) => (cuts && cuts[k] != null && cuts[k] !== '' ? Number(cuts[k]) : NaN));
+  return v.every((x) => Number.isFinite(x) && x > 0) && v[0] >= v[1] && v[1] >= v[2] && v[2] >= v[3];
+}
+function capRangeOf(size, cuts) {
+  if (!size.length || !capCutsOk(cuts)) return null;
+  const band = { small: [0, Number(cuts.r251)], mid: [Number(cuts.r250), Number(cuts.r101)], large: [Number(cuts.r100), MCAP_MAX] };
+  return [band[size[0]][0], band[size[size.length - 1]][1]];
 }
 function sanitizeSortBy(sortField, filters) {
   if (!sortField) return null;
@@ -342,16 +385,35 @@ function buildDemandFetchArgs(filters) {
 // ---- LAYER 1: page.jsx buildFetchArgsFromFilters -----------------------------
 // The page's own initial state: what a config without the key falls back to.
 const INITIAL_FILTERS = ['Market Cap', 'Basket', 'Sector', 'Prev Price', 'Exchange'];
+// What each card starts on. A screen that has the card but none of its settings (an old one)
+// still runs it on these; without them its condition would silently go missing here.
+const START = {
+  emaCrossovers: [{ left: 'daily_ema20', right: 'daily_ema50', dir: 'gt' }],
+  smaCrossovers: [{ left: 'daily_sma20', right: 'daily_sma50', dir: 'gt' }],
+  historicalEmaCrossovers: [{ left: 'daily_ema20', right: 'daily_ema50', dir: 'gt' }],
+  historicalSmaCrossovers: [{ left: 'daily_sma20', right: 'daily_sma50', dir: 'gt' }],
+  emaProximities: [{ field: 'daily_ema20', minPercent: 1, maxPercent: 3, dir: 'up' }],
+  smaProximities: [{ field: 'daily_sma20', minPercent: 1, maxPercent: 3, dir: 'up' }],
+  priceCrossovers: [{ field: 'daily_ema20', dir: 'gt' }],
+  smaPriceCrossovers: [{ field: 'daily_sma20', dir: 'gt' }],
+  deliveryRange: [0, 100], volumeDays: 30, volumeMultiplier: 3, rsiRange: [0, 100], emaAlign: DEFAULT_EMA_ALIGN, dailyTtmPeOp: 'within',
+  bigPlayerScore: [0, 100], growthScore: [0, 100], momentumScore: [0, 100],
+  bigPlayerScoreStart: [0, 100], growthScoreStart: [0, 100], momentumScoreStart: [0, 100],
+  bigPlayerScoreEnd: [0, 100], growthScoreEnd: [0, 100], momentumScoreEnd: [0, 100],
+};
 
 // `defaults` = the page's LIVE state defaults, which production uses whenever a
-// saved config lacks a field (legacy configs) and ALWAYS for Quarterly EPS
-// Growth (production never restores the saved quarter/range - proven by three
-// captured screeners all sending the same live quarter and bounds):
+// saved config lacks a field (legacy configs):
 //   { ranges: {market_cap:[lo,hi], pe_ratio, roe, roce, debt_ratio, close_price, eps_growth},
-//     latestQuarter: '202509 vs 202409' }
+//     latestQuarter: '202609 vs 202509' }                    the NEWEST quarter on offer
 // Both come from stockkar.in (/api/global-filter/filters/ranges, /available-quarters).
-function buildFetchArgsFromFilters(saved, defaults) {
+// `night` = what the nightly tables answered (savedfilter-cards.js), plus
+//   capCuts: { r100, r101, r250, r251 }                      today's company-size edges
+// savedFilterNeeds() says which of them a screen uses.
+function buildFetchArgsFromFilters(saved, defaults, night) {
   if (!saved || typeof saved !== 'object') return {};
+  saved = { ...saved };
+  Object.keys(START).forEach((k) => { if (saved[k] === undefined || saved[k] === null) saved[k] = START[k]; });
   const D = (defaults && defaults.ranges) || {};
   const range = (savedRange, key) => Array.isArray(savedRange) ? savedRange : (Array.isArray(D[key]) ? D[key] : null);
   // applyFilterState only replaces activeFilters when the KEY is present; an
@@ -374,7 +436,8 @@ function buildFetchArgsFromFilters(saved, defaults) {
     args.swingValue = Array.isArray(saved.swingUniverse) ? saved.swingUniverse : [];
   }
   if (has('Basket')) { args.basketsActive = true; args.basketsArray = saved.selectedBaskets || []; }
-  const mc = range(saved.marketCapRange, 'market_cap');
+  // A saved company size opens on today's edges; without them, on the range it was saved with.
+  const mc = capRangeOf(capSizeOf(saved.marketCapSize), night && night.capCuts) || range(saved.marketCapRange, 'market_cap');
   if (has('Market Cap') && mc) { args.marketCapActive = true; args.marketCapMin = mc[0]; args.marketCapMax = mc[1]; }
   const pe = range(saved.peRatioRange, 'pe_ratio');
   if (has('PE Ratio') && pe) { args.peRatioActive = true; args.peRatioMin = pe[0]; args.peRatioMax = pe[1]; }
@@ -398,7 +461,7 @@ function buildFetchArgsFromFilters(saved, defaults) {
     bigPlayerTrend: saved.bigPlayerTrend, growthTrend: saved.growthTrend, momentumTrend: saved.momentumTrend,
     bigPlayerStartEnabled: saved.bigPlayerStartEnabled, growthStartEnabled: saved.growthStartEnabled, momentumStartEnabled: saved.momentumStartEnabled,
   }));
-  if (has('Delivery %') && Array.isArray(saved.deliveryRange)) { args.deliveryActive = true; args.deliveryMin = saved.deliveryRange[0]; args.deliveryMax = saved.deliveryRange[1]; }
+  if (has('Delivery %') && !cards.isVolNew('Delivery %', saved.volFilters) && Array.isArray(saved.deliveryRange)) { args.deliveryActive = true; args.deliveryMin = saved.deliveryRange[0]; args.deliveryMax = saved.deliveryRange[1]; }
   if (has('% Within EMA') && Array.isArray(saved.emaProximities)) args.emaProximities = saved.emaProximities.map(normalizeMaProximity);
   if (has('% Within SMA') && Array.isArray(saved.smaProximities)) args.smaProximities = saved.smaProximities.map(normalizeMaProximity);
   if (has('EMA above EMA') && Array.isArray(saved.emaCrossovers)) args.emaCrossovers = saved.emaCrossovers.map(normalizeMaPair);
@@ -434,6 +497,15 @@ function buildFetchArgsFromFilters(saved, defaults) {
       ? saved.rsiFilters : DEFAULT_RSI_FILTERS;
     args.rsiMaTokens = buildRsiMaTokens(saved.rsiMa !== undefined ? normalizeRsiMa(saved.rsiMa) : EMPTY_RSI_MA);
   }
+  // The nightly tables: one token per condition, in the order the cards were ticked; the RSI
+  // card's extra ways ("held for 5 sessions") travel with the technical ones.
+  args.fundTokens = cards.fundTokensOf(af, saved.fundFilters, { ROE: roe, ROCE: roce, 'Debt Ratio': de }, { ROE: D.roe, ROCE: D.roce, 'Debt Ratio': D.debt_ratio }, night);
+  args.techTokens = cards.techTokensOf(af, saved.techFilters, night).concat(has('RSI') ? cards.rsiTokensOf(args.rsiRangeList, saved.rsiWays) : []);
+  args.volTokens = cards.volTokensOf(af, saved.volFilters);
+  // "Screener list": start from one screener of the site's library, on its latest list. The API
+  // knows the library, so the key goes out as saved: a new screener works here at once, and one
+  // it does not have is refused by name instead of being ignored.
+  if (has('Screener list') && typeof saved.screenerList === 'string' && saved.screenerList) args.screenerValue = saved.screenerList;
   // MACD: the saved settings merge over the card's defaults; a screen with the
   // card on but nothing saved runs the defaults (daily bullish cross within 3).
   if (has('MACD')) args.macdFilter = { ...DEFAULT_MACD, ...(saved.macdFilter && typeof saved.macdFilter === 'object' ? saved.macdFilter : {}) };
@@ -442,10 +514,12 @@ function buildFetchArgsFromFilters(saved, defaults) {
   // Shakeout: the page starts on its default (daily EMA 50) and applies the saved
   // settings when the screen has any (applyFilterState, then loadData).
   if (has('Shakeout')) args.shakeoutTokens = buildShakeoutTokens(saved.shakeoutFilter !== undefined ? normalizeShakeout(saved.shakeoutFilter) : DEFAULT_SHAKEOUT);
-  if (has('Fearless Indicator') && saved.supertrendSignal) args.supertrendSignal = saved.supertrendSignal;
-  if (has('Fearless Indicator') && saved.supertrendPct !== undefined) args.supertrendPct = saved.supertrendPct;
+  if (has('Fearless Indicator')) {
+    args.supertrendSignal = saved.supertrendSignal || 'bullish';
+    args.supertrendPct = saved.supertrendPct === undefined ? 3 : Math.max(0, Number(saved.supertrendPct) || 0);
+  }
   if (has('Pivot')) Object.assign(args, buildFearlessZoneStateFromLegacy(saved));
-  if (has('EMA Alignment') && saved.emaAlign) args.emaAlign = { ...DEFAULT_EMA_ALIGN, ...saved.emaAlign };
+  if (has('EMA Alignment')) args.emaAlign = { ...DEFAULT_EMA_ALIGN, ...saved.emaAlign };
   if (has('Price Near High')) {
     // ADVANCED NEAR-HIGH IS LIVE (re-measured 2026-09-09). On 2026-09-08 the
     // captured "52 week high" sent fall_days/fall_pct; it now sends
@@ -453,26 +527,24 @@ function buildFetchArgsFromFilters(saved, defaults) {
     // and "when" entirely, so this is a REAL selection difference, not cosmetic.
     const advWhen = saved.nearHighWhen || 'any';
     const advSide = saved.nearHighSide || 'below';
-    if (advWhen !== 'any' || advSide === 'above') {
-      args.nearHighAdv = { days: saved.fallDays || 30, pct: Math.max(0, Number(saved.fallPct) || 0), when: advWhen, side: advSide };
-    } else {
-      if (saved.fallDays) args.fallDays = saved.fallDays;
-      if (saved.fallPct !== undefined) args.fallPct = normalizeFallPctForApi(saved.fallPct);
-    }
+    const days = Number(saved.fallDays) || 30;
+    const pct = saved.fallPct === undefined ? 3 : Math.max(0, Number(saved.fallPct) || 0);
+    // The box is a plain percent since 2026-12: 1 is 1%, never 100%.
+    if (advWhen !== 'any' || advSide === 'above') args.nearHighAdv = { days, pct, when: advWhen, side: advSide };
+    else { args.fallDays = days; args.fallPct = pct / 100; }
   }
   if (has('Your Date, Your Volume') && saved.volumeSpike && saved.volumeSpike.date) args.volumeSpike = saved.volumeSpike;
-  if (has('Volume Traces')) {
+  if (has('Volume Traces') && !cards.isVolNew('Volume Traces', saved.volFilters)) {
     if (saved.volumeDays !== undefined) args.volumeDays = saved.volumeDays;
     if (saved.volumeMultiplier !== undefined) args.volumeMultiplier = saved.volumeMultiplier;
     args.volumePlayActive = true;
   }
   if (has('Quarterly EPS Growth')) {
-    // PRODUCTION never restores the saved quarter/range: the page's live state
-    // (latest available quarter, eps_growth bounds from /filters/ranges) is what
-    // goes out. Saved values are the fallback only when no live defaults exist.
-    const quarter = (defaults && defaults.latestQuarter) || saved.quarterlyEpsQuarter;
-    const eps = Array.isArray(D.eps_growth) ? D.eps_growth : (Array.isArray(saved.quarterlyEpsRange) ? saved.quarterlyEpsRange : null);
-    if (quarter && eps) { args.quarterlyEpsActive = true; args.quarterlyEpsQuarter = quarter; args.quarterlyEpsMin = eps[0]; args.quarterlyEpsMax = eps[1]; }
+    // Since 2026-12 the page opens the quarter and the range the screen was saved with
+    // (before, it always sent its own live ones). A screen without them gets the newest
+    // quarter and the widest range.
+    const eps = epsOf(saved, defaults);
+    if (eps) { args.quarterlyEpsActive = true; args.quarterlyEpsQuarter = eps.quarter; args.quarterlyEpsMin = eps.range[0]; args.quarterlyEpsMax = eps.range[1]; }
   }
   // FORM YOUR OWN CANDLE. The page hands fetchStocks its candle groups whether or
   // not a candle card is on, and fetchStocks emits cb_groups for any non-empty
@@ -532,8 +604,9 @@ function buildFetchArgsFromFilters(saved, defaults) {
     if (Array.isArray(saved.dailyTtmPeRange)) {
       args.dailyTtmPeMin = Math.max(0, Math.min(100, Number(saved.dailyTtmPeRange[0]) || 0));
       args.dailyTtmPeMax = Math.max(0, Math.min(100, Number(saved.dailyTtmPeRange[1]) || 0));
-    } else if (saved.dailyTtmPePct !== undefined) {
-      args.dailyTtmPeMin = 0; args.dailyTtmPeMax = Math.max(0, Math.min(100, Number(saved.dailyTtmPePct) || 0));
+    } else {
+      args.dailyTtmPeMin = 0;
+      args.dailyTtmPeMax = saved.dailyTtmPePct === undefined ? 100 : Math.max(0, Math.min(100, Number(saved.dailyTtmPePct) || 0));
     }
   }
   const nz = (v, d) => (v === undefined || v === null) ? d : v;
@@ -589,12 +662,14 @@ function fetchStocksParams(a) {
     if (Array.isArray(a.swingValue)) a.swingValue.forEach(level => params.append('swing', level));
   }
   if (a.basketsActive && Array.isArray(a.basketsArray) && a.basketsArray.length > 0) a.basketsArray.forEach(b => params.append('baskets', b));
-  if (a.marketCapActive) { params.set('market_cap_min', String(Math.floor(a.marketCapMin))); params.set('market_cap_max', String(Math.floor(a.marketCapMax))); }
-  if (a.peRatioActive) { params.set('pe_ratio_min', String(Math.floor(a.peRatioMin))); params.set('pe_ratio_max', String(Math.floor(a.peRatioMax))); }
-  if (a.roeActive) { params.set('roe_min', String(Math.floor(a.roeMin))); params.set('roe_max', String(Math.floor(a.roeMax))); }
-  if (a.roceActive) { params.set('roce_min', String(Math.floor(a.roceMin))); params.set('roce_max', String(Math.floor(a.roceMax))); }
-  if (a.deRatioActive) { params.set('de_ratio_min', String(Math.floor(a.deRatioMin))); params.set('de_ratio_max', String(Math.floor(a.deRatioMax))); }
-  if (a.closePriceActive) { params.set('close_price_min', String(Math.floor(a.closePriceMin))); params.set('close_price_max', String(Math.floor(a.closePriceMax))); }
+  if (a.screenerValue) params.set('screener', a.screenerValue);
+  const setRange = (name, lo, hi) => { params.set(name + '_min', String(rangeLo(lo))); params.set(name + '_max', String(rangeHi(hi))); };
+  if (a.marketCapActive) setRange('market_cap', a.marketCapMin, a.marketCapMax);
+  if (a.peRatioActive) setRange('pe_ratio', a.peRatioMin, a.peRatioMax);
+  if (a.roeActive) setRange('roe', a.roeMin, a.roeMax);
+  if (a.roceActive) setRange('roce', a.roceMin, a.roceMax);
+  if (a.deRatioActive) { const de = (v) => String(Math.round(Number(v) * 100) / 100); params.set('de_ratio_min', de(a.deRatioMin)); params.set('de_ratio_max', de(a.deRatioMax)); }
+  if (a.closePriceActive) setRange('close_price', a.closePriceMin, a.closePriceMax);
 
   const def = (v) => v !== undefined;
   if (a.bigPlayerScoreActive && def(a.bigPlayerScoreMin) && def(a.bigPlayerScoreMax)) { params.set('big_player_score_min', String(a.bigPlayerScoreMin)); params.set('big_player_score_max', String(a.bigPlayerScoreMax)); }
@@ -612,9 +687,11 @@ function fetchStocksParams(a) {
     const v = a[k]; if (v === 'increasing' || v === 'decreasing' || v === 'stable') params.set(['big_player_trend', 'growth_trend', 'momentum_trend'][i], v);
   });
   if (a.dailyTtmPeOp) params.set('daily_ttm_pe_op', a.dailyTtmPeOp);
-  if (a.dailyTtmPeMin !== undefined && a.dailyTtmPeMin !== null) params.set('daily_ttm_pe_min', String(a.dailyTtmPeMin));
-  if (a.dailyTtmPeMax !== undefined && a.dailyTtmPeMax !== null) { params.set('daily_ttm_pe_max', String(a.dailyTtmPeMax)); params.set('daily_ttm_pe_pct', String(a.dailyTtmPeMax)); }
   const nn = (v) => v !== undefined && v !== null;
+  const pct = (v, fallback) => clampNum(v, { min: 0, max: 100, fallback });
+  const [peLo, peHi] = orderPair(nn(a.dailyTtmPeMin) ? pct(a.dailyTtmPeMin, 0) : null, nn(a.dailyTtmPeMax) ? pct(a.dailyTtmPeMax, 100) : null);
+  if (nn(peLo)) params.set('daily_ttm_pe_min', String(peLo));
+  if (nn(peHi)) { params.set('daily_ttm_pe_max', String(peHi)); params.set('daily_ttm_pe_pct', String(peHi)); }
   if (a.returnsEfficiencyActive && nn(a.returnsEfficiencyMin) && nn(a.returnsEfficiencyMax)) { params.set('returns_efficiency_score_min', String(a.returnsEfficiencyMin)); params.set('returns_efficiency_score_max', String(a.returnsEfficiencyMax)); }
   if (a.longTermGrowthActive && nn(a.longTermGrowthMin) && nn(a.longTermGrowthMax)) { params.set('long_term_growth_score_min', String(a.longTermGrowthMin)); params.set('long_term_growth_score_max', String(a.longTermGrowthMax)); }
   if (a.shortTermGrowthActive && nn(a.shortTermGrowthMin) && nn(a.shortTermGrowthMax)) { params.set('short_term_growth_score_min', String(a.shortTermGrowthMin)); params.set('short_term_growth_score_max', String(a.shortTermGrowthMax)); }
@@ -642,8 +719,11 @@ function fetchStocksParams(a) {
     if (l && r && cross.dir) { params.append('ema_cross_short', l[1]); params.append('ema_cross_long', r[1]); params.append('ema_cross_dir', cross.dir); }
     else if (left && right && cross.dir) params.append('ma_crossovers', left + '-' + right + '-' + cross.dir);
   });
-  if (a.deliveryActive) { params.set('delivery_min', String(a.deliveryMin)); params.set('delivery_max', String(a.deliveryMax)); }
-  if (a.volumePlayActive) { params.set('volume_days', String(a.volumeDays)); params.set('volume_multiplier', String(a.volumeMultiplier)); }
+  if (a.deliveryActive) { params.set('delivery_min', String(pct(a.deliveryMin, 0))); params.set('delivery_max', String(pct(a.deliveryMax, 100))); }
+  if (a.volumePlayActive) {
+    params.set('volume_days', String(clampNum(a.volumeDays, { min: 1, int: true, fallback: 30 })));
+    params.set('volume_multiplier', String(clampNum(a.volumeMultiplier, { min: 1, fallback: 3 })));
+  }
   [].concat(emaProximities, Array.isArray(a.smaProximities) ? a.smaProximities : []).forEach(({ field, period, percent, minPercent, maxPercent, dir }) => {
     const resolvedField = field || ('daily_ema' + (Number(period) || 20));
     const legacyPeriod = (LEGACY.exec(resolvedField) || [])[1] || null;
@@ -656,8 +736,8 @@ function fetchStocksParams(a) {
       return;
     }
     const mag = Math.abs(Number(percent) || 0) / 100;
-    const pct = dir === 'down' ? -mag : dir === 'up' ? mag : (Number(percent) || 0) / 100;
-    if (legacyPeriod) params.append('ema_proximity', legacyPeriod + ':' + pct); else params.append('ma_proximity', resolvedField + ':' + pct);
+    const signed = dir === 'down' ? -mag : dir === 'up' ? mag : (Number(percent) || 0) / 100;
+    if (legacyPeriod) params.append('ema_proximity', legacyPeriod + ':' + signed); else params.append('ma_proximity', resolvedField + ':' + signed);
   });
   [].concat(Array.isArray(a.priceCrossovers) ? a.priceCrossovers : [], Array.isArray(a.smaPriceCrossovers) ? a.smaPriceCrossovers : []).forEach((item) => {
     const field = (item && item.field) || (item && item.ema ? 'daily_ema' + item.ema : null);
@@ -692,12 +772,11 @@ function fetchStocksParams(a) {
       params.append('ma_crossovers', left + '-' + right + '-' + item.dir);
     }
   });
-  if (activeFilters.includes('RSI 14')) { if (nn(a.rsiMin)) params.set('rsi_min', String(a.rsiMin)); if (nn(a.rsiMax)) params.set('rsi_max', String(a.rsiMax)); }
+  if (activeFilters.includes('RSI 14')) { if (nn(a.rsiMin)) params.set('rsi_min', String(pct(a.rsiMin, 0))); if (nn(a.rsiMax)) params.set('rsi_max', String(pct(a.rsiMax, 100))); }
   if (activeFilters.includes('RSI') && Array.isArray(a.rsiRangeList)) {
     a.rsiRangeList.forEach((row) => {
       if (!row || !row.timeframe) return;
-      const lo = row.min === '' || row.min === undefined || row.min === null ? '' : String(row.min);
-      const hi = row.max === '' || row.max === undefined || row.max === null ? '' : String(row.max);
+      const [lo, hi] = orderPair(row.min === '' || !nn(row.min) ? '' : String(pct(row.min, 0)), row.max === '' || !nn(row.max) ? '' : String(pct(row.max, 100)));
       if (lo === '' && hi === '') return;
       params.append('rsi_range', row.timeframe + ':' + lo + ':' + hi);
     });
@@ -709,6 +788,10 @@ function fetchStocksParams(a) {
   if (activeFilters.includes('ADX') && Array.isArray(a.adxTokens)) a.adxTokens.forEach((t) => params.append('adx', t));
   // Shakeout (EMA): one token per timeframe (stockkar-api fetch_ema_shakeout).
   if (activeFilters.includes('Shakeout') && Array.isArray(a.shakeoutTokens)) a.shakeoutTokens.forEach((t) => params.append('shakeout', t));
+  // The nightly tables (Pro): company figures, technicals, Play With Volume.
+  (a.fundTokens || []).forEach((t) => params.append('fund', t));
+  (a.techTokens || []).forEach((t) => params.append('tech', t));
+  (a.volTokens || []).forEach((t) => params.append('vol', t));
   if (activeFilters.includes('MACD') && a.macdFilter) {
     // One timeframe per request; `within` counts bars of that timeframe, so
     // nothing here is a date and nothing needs rolling.
@@ -729,36 +812,40 @@ function fetchStocksParams(a) {
   if (activeFilters.includes('Pivot') || activeFilters.includes('Fearless Zone')) {
     const hasDistance = nn(a.fearlessZoneWithinPct) && a.fearlessZoneWithinPct !== '' && Number.isFinite(Number(a.fearlessZoneWithinPct));
     if (a.fearlessZoneColor && a.fearlessZoneColor !== 'all') params.set('fearless_zone_color', a.fearlessZoneColor);
-    if (hasDistance) params.set('fearless_zone_within_pct', String(Number(a.fearlessZoneWithinPct)));
+    if (hasDistance) params.set('fearless_zone_within_pct', String(clampNum(a.fearlessZoneWithinPct, { min: 0, fallback: 0 })));
   }
   if (activeFilters.includes('Price Near High') || activeFilters.includes('Stock Has Fallen')) {
-    if (a.fallDays && a.fallPct !== undefined && a.fallPct !== null && a.fallPct !== '') { params.set('fall_days', String(a.fallDays)); params.set('fall_pct', String(Number(a.fallPct))); }
+    if (a.fallDays && a.fallPct !== undefined && a.fallPct !== null && a.fallPct !== '') {
+      params.set('fall_days', String(clampNum(a.fallDays, { min: 1, int: true, fallback: 30 })));
+      params.set('fall_pct', String(clampNum(a.fallPct, { min: 0, fallback: 0 })));
+    }
   }
   if (Array.isArray(a.patternFilters) && a.patternFilters.length) params.set('pattern_filters', JSON.stringify(a.patternFilters));
   if (a.cpAuto && a.cpAuto.active) {
-    params.set('consol_auto_days', String(a.cpAuto.days || 10));
+    params.set('consol_auto_days', String(clampNum(a.cpAuto.days || 10, { min: 3, max: 120, int: true, fallback: 10 })));
     const rp = Array.isArray(a.cpAuto.rangePct) ? a.cpAuto.rangePct : [0, 100];
-    params.set('consol_auto_min_pct', String(rp[0] === undefined || rp[0] === null ? 0 : rp[0]));
-    params.set('consol_auto_max_pct', String(rp[1] === undefined || rp[1] === null ? 100 : rp[1]));
+    params.set('consol_auto_min_pct', String(pct(rp[0], 0)));
+    params.set('consol_auto_max_pct', String(pct(rp[1], 100)));
     (a.cpAuto.nearHighs || []).forEach((d) => params.append('near_highs', d + ':' + (a.cpAuto.nearHighPct === undefined || a.cpAuto.nearHighPct === null ? 10 : a.cpAuto.nearHighPct)));
     (a.cpAuto.emas || []).forEach((p) => params.append('consol_emas', p + ':' + (a.cpAuto.emaPct === undefined || a.cpAuto.emaPct === null ? 3 : a.cpAuto.emaPct)));
   }
   if (activeFilters.includes('EMA Alignment') && a.emaAlign && Array.isArray(a.emaAlign.emas) && a.emaAlign.emas.length >= 2) {
     const asc = a.emaAlign.emas.map(Number).sort((x, y) => x - y);
     params.set('ema_align', a.emaAlign.direction === 'bearish' ? asc.slice().reverse().join('>') : a.emaAlign.direction === 'any' ? asc.join(',') : asc.join('>'));
-    if (a.emaAlign.spreadOn && Number.isFinite(Number(a.emaAlign.spreadPct))) params.set('ema_align_spread_max', String(Math.max(0, Number(a.emaAlign.spreadPct))));
+    if (a.emaAlign.tf === 'monthly') params.set('ema_align_tf', 'monthly');   // the card's Monthly tab (2026-12)
+    if (a.emaAlign.spreadOn && Number.isFinite(Number(a.emaAlign.spreadPct))) params.set('ema_align_spread_max', String(pct(Number(a.emaAlign.spreadPct), 0)));
     if (a.emaAlign.price === 'above' || a.emaAlign.price === 'below') params.set('ema_align_price', a.emaAlign.price);
   }
   if (a.nearHighAdv && a.nearHighAdv.days && nn(a.nearHighAdv.pct)) {
-    params.set('nh_days', String(a.nearHighAdv.days)); params.set('nh_pct', String(a.nearHighAdv.pct));
+    params.set('nh_days', String(clampNum(a.nearHighAdv.days, { min: 5, max: 2500, int: true, fallback: 30 }))); params.set('nh_pct', String(pct(a.nearHighAdv.pct, 0)));
     params.set('nh_side', a.nearHighAdv.side === 'above' ? 'above' : 'below');
     const w = String(a.nearHighAdv.when || 'any');
-    if (w.startsWith('within:') || w.startsWith('before:')) { const [d, n] = w.split(':'); params.set('nh_when', d); params.set('nh_when_days', String(parseInt(n, 10) || 30)); }
+    if (w.startsWith('within:') || w.startsWith('before:')) { const [d, n] = w.split(':'); params.set('nh_when', d); params.set('nh_when_days', String(clampNum(parseInt(n, 10) || 30, { min: 1, max: 2000, int: true, fallback: 30 }))); }
   }
   if (activeFilters.includes('Your Date, Your Volume') && a.volumeSpike && a.volumeSpike.date) {
     params.set('volume_spike_date', String(a.volumeSpike.date).split('T')[0]);
-    if (a.volumeSpike.multiplier) params.set('volume_spike_multiplier', String(a.volumeSpike.multiplier));
-    if (a.volumeSpike.days) params.set('volume_spike_days', String(a.volumeSpike.days));
+    if (a.volumeSpike.multiplier) params.set('volume_spike_multiplier', String(clampNum(a.volumeSpike.multiplier, { min: 1, fallback: 3 })));
+    if (a.volumeSpike.days) params.set('volume_spike_days', String(clampNum(a.volumeSpike.days, { min: 1, int: true, fallback: 60 })));
   }
   const fyocEnabled = a.fyocActive || activeFilters.some(n => ['Form Your Own Candle', FYOC_TF_FILTER_NAME.daily, FYOC_TF_FILTER_NAME.weekly, FYOC_TF_FILTER_NAME.monthly].includes(n))
     || (a.fyocDaily && a.fyocDaily.length) || (a.fyocWeekly && a.fyocWeekly.length) || (a.fyocMonthly && a.fyocMonthly.length);
@@ -796,8 +883,8 @@ function fetchStocksParams(a) {
       if (f.timeframe) params.set('cp_timeframe', String(f.timeframe));
       if (f.ref_from) params.set('cp_ref_from', String(f.ref_from));
       if (f.ref_to) params.set('cp_ref_to', String(f.ref_to));
-      if (nn(f.points_min)) params.set('cp_points_min', String(f.points_min));
-      if (nn(f.points_max)) params.set('cp_points_max', String(f.points_max));
+      if (nn(f.points_min)) params.set('cp_points_min', String(clampNum(f.points_min, { min: 0, max: 14, int: true, fallback: 0 })));
+      if (nn(f.points_max)) params.set('cp_points_max', String(clampNum(f.points_max, { min: 0, max: 14, int: true, fallback: 14 })));
       if (f.status) params.set('cp_status', String(f.status));
       if (f.ref_label) params.set('ref_label', String(f.ref_label));
       if (nn(f.ref_body_min)) params.set('ref_body_min', String(f.ref_body_min));
@@ -810,17 +897,34 @@ function fetchStocksParams(a) {
   return params;
 }
 
-// ---- the one call server.js makes -------------------------------------------
+// ---- the calls server.js makes ----------------------------------------------
+// Which of tonight's answers a screen uses: { fundamentals, technical, capCuts }.
+function savedFilterNeeds(savedFilters) {
+  const f = savedFilters || {};
+  const active = Array.isArray(f.activeFilters) ? f.activeFilters : [];
+  return { ...cards.nightNeeds(f), capCuts: active.includes('Market Cap') && capSizeOf(f.marketCapSize).length > 0 };
+}
+// What cannot be translated as saved, in plain words; [] = nothing. A condition is never
+// dropped to make a screen fit: that only widens it.
+function savedFilterGaps(savedFilters, night, defaults) {
+  const f = savedFilters || {};
+  const out = cards.savedFilterGaps(f, night);
+  if (normalizeActiveFilterNames(f.activeFilters, f).includes('Quarterly EPS Growth') && !epsOf(f, defaults)) {
+    out.push('"Quarterly EPS Growth" uses the newest results quarter, and stockkar.in did not send it');
+  }
+  return out;
+}
 // savedFilters: the saved filter's `filters` object, rolling dates ALREADY resolved.
-// opts: { limit, offset, defaults } - see buildFetchArgsFromFilters for `defaults`.
+// opts: { limit, offset, defaults, night } - see buildFetchArgsFromFilters for the last two.
 function buildSavedFilterQuery(savedFilters, opts) {
-  const args = buildFetchArgsFromFilters(savedFilters, opts && opts.defaults);
+  const args = buildFetchArgsFromFilters(savedFilters, opts && opts.defaults, opts && opts.night);
   if (opts && opts.limit !== undefined) args.limit = opts.limit;
   if (opts && opts.offset !== undefined) args.offset = opts.offset;
   return fetchStocksParams(args);
 }
 
 module.exports = {
-  buildSavedFilterQuery, buildFetchArgsFromFilters, fetchStocksParams, normalizeActiveFilterNames,
+  buildSavedFilterQuery, savedFilterNeeds, savedFilterGaps, newestQuarter, capCutsOk,
+  buildFetchArgsFromFilters, fetchStocksParams, normalizeActiveFilterNames,
   LEGACY_FILTER_NAME_MAP, HANDLED_FILTER_NAMES, DEMAND_FILTER_CONFIG, INITIAL_FILTERS,
 };

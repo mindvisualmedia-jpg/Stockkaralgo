@@ -2177,6 +2177,16 @@ function stockkarHostGet(hostname, apiPath, token, callback) {
 function stockkarGet(apiPath, token, callback) {
   stockkarHostGet(STOCKKAR_HOST, apiPath, token, callback);
 }
+// When stockkar.in says no (2026-12-24): its own reason, or null when it answered. An
+// error body has no rows in it, so an unread refusal looked like "no stocks found".
+function stockkarRefusal(r) {
+  const status = Number(r && r.status) || 0;
+  if (status >= 200 && status < 300) return null;
+  const d = r && r.data && r.data.detail;
+  const said = typeof d === 'string' ? d : (Array.isArray(d) ? d.map(x => x && x.msg).filter(Boolean).join('; ') : '');
+  const hint = status === 401 ? ' - save your Stockkar token again in Settings' : (status === 404 ? ' - it may have been deleted there' : '');
+  return (said.trim().replace(/\.$/, '').slice(0, 200) || 'HTTP ' + status) + hint;
+}
 
 // ---- Rolling-date descriptors in saved filters -------------------------------
 // Saved filters persist dates as { rolling: true, back: N } and are re-resolved
@@ -2185,16 +2195,16 @@ function stockkarGet(apiPath, token, callback) {
 // stringifies to "[object Object]", and the screener returns ZERO stocks.
 // Pure logic + its semantics live in rollingdates.js (unit-tested).
 const { resolveRollingFilterDates, hasRollingDates } = require('./rollingdates');
-const { buildSavedFilterQuery } = require('./savedfilter-query');
+const { buildSavedFilterQuery, savedFilterNeeds, savedFilterGaps, newestQuarter, capCutsOk } = require('./savedfilter-query');
 
 // Fetch the three trading calendars the resolver needs. Best-effort per calendar:
 // a missing weekly/monthly list only affects filters that use those timeframes,
 // and the daily list alone still fixes the common (demand/EMA-cross) dates.
 // The page's LIVE defaults (2026-09-08): slider bounds from /filters/ranges and
-// the last entry of /available-quarters. Production uses them for any field a
-// saved config lacks (legacy configs) and ALWAYS for Quarterly EPS Growth.
-// Cached an hour like the site's own responses; a failed fetch yields null and
-// the port falls back to the saved values (never blocks a screener).
+// the newest entry of /available-quarters (they come newest first). Production
+// uses them for any field a saved config lacks (legacy configs).
+// Cached an hour like the site's own responses, once both have loaded; a failed
+// fetch yields null and the port falls back to the saved values.
 let _liveDefaultsCache = { at: 0, value: null };
 function fetchStockkarLiveDefaults(token, callback) {
   if (_liveDefaultsCache.value && Date.now() - _liveDefaultsCache.at < 60 * 60 * 1000) return callback(_liveDefaultsCache.value);
@@ -2202,12 +2212,51 @@ function fetchStockkarLiveDefaults(token, callback) {
     stockkarGet('/api/global-filter/available-quarters', token, (e2, r2) => {
       const ranges = !e1 && r1?.data && typeof r1.data === 'object' && !Array.isArray(r1.data) ? r1.data : null;
       const quarters = !e2 && Array.isArray(r2?.data) ? r2.data : (Array.isArray(r2?.data?.data) ? r2.data.data : null);
-      const last = quarters && quarters.length ? quarters[quarters.length - 1] : null;
-      const latestQuarter = last ? (typeof last === 'string' ? last : last.key) : null;
+      const latestQuarter = newestQuarter(quarters);
       if (!ranges && !latestQuarter) { console.log('[FILTER DEFAULTS] unavailable: ' + (e1 || e2 || 'empty')); return callback(null); }
       const value = { ranges: ranges || {}, latestQuarter: latestQuarter || null };
-      _liveDefaultsCache = { at: Date.now(), value };
+      if (ranges && latestQuarter) _liveDefaultsCache = { at: Date.now(), value };
       callback(value);
+    });
+  });
+}
+// What tonight's data adds to a screener (2026-12-24): the market's own levels behind the
+// company figures, the series the technicals can use, and today's Small / Mid / Large cap
+// edges. The page reads the same answers. Only what the screener uses is asked for
+// (savedFilterNeeds), all at once, and an answer is kept an hour for that login. One that
+// did not come is left out: savedFilterGaps then says what cannot be translated without it.
+const STOCKLAB_NIGHT = {
+  fundamentals: (token, done) => stocklabMeta('/api/global-filter/fundamentals/meta', token, done),
+  technical: (token, done) => stocklabMeta('/api/global-filter/technical/meta', token, done),
+  capCuts: (token, done) => {
+    const caps = {};
+    let left = 2;
+    [99, 249].forEach((offset) => stockkarGet('/api/global-filter/stocks?sort_by=market_cap&sort_order=desc&limit=2&offset=' + offset, token, (err, r) => {
+      const rows = !err && !stockkarRefusal(r) && Array.isArray(r.data && r.data.data) ? r.data.data : [];
+      [1, 2].forEach((k) => { const v = rows[k - 1] && rows[k - 1].market_cap; caps['r' + (offset + k)] = v === undefined ? null : v; });
+      if (--left === 0) done(capCutsOk(caps) ? caps : null);
+    }));
+  },
+};
+function stocklabMeta(apiPath, token, done) {
+  stockkarGet(apiPath, token, (err, r) => done(!err && !stockkarRefusal(r) && r.data && typeof r.data === 'object' && !Array.isArray(r.data) ? r.data : null));
+}
+const _stocklabNight = new Map();   // part -> { at, token, value }
+function fetchStocklabNight(token, needs, callback) {
+  const parts = Object.keys(STOCKLAB_NIGHT).filter(part => needs[part]);
+  const night = {};
+  let left = parts.length;
+  if (!left) return callback(night);
+  parts.forEach((part) => {
+    const give = (value) => {
+      if (value) night[part] = value; else console.log('[STOCKLAB NIGHT] not available: ' + part);
+      if (--left === 0) callback(night);
+    };
+    const kept = _stocklabNight.get(part);
+    if (kept && kept.token === token && Date.now() - kept.at < 60 * 60 * 1000) return give(kept.value);
+    STOCKLAB_NIGHT[part](token, (value) => {
+      if (value) _stocklabNight.set(part, { at: Date.now(), token, value });
+      give(value);
     });
   });
 }
@@ -11832,9 +11881,14 @@ function notifyScreenerRefreshFailure(job, err) {
     const nm = cfg.algoName || cfg.screenerSourceName || cfg.screenerName || cfg.screenerSlug || job.id;
     if (!screenerAlertOnce('refresh:' + job.id)) return;
     const held = Array.isArray(cfg.screenerStocks) ? cfg.screenerStocks.length : 0;
-    sendTelegram('🟠 <b>Stockkar - ' + nm + ': screener did not refresh</b>\n' + String(err).slice(0, 160)
+    // Until 2026-12-24 a screener that could not be read refreshed to nearly the whole
+    // market. An algo that already holds that list keeps it (a basket is never wiped
+    // here), so say what it is.
+    const wholeMarket = String(cfg.algoTab || '').toLowerCase() === 'saved' && held >= STOCKKAR_MAX_LIMIT;
+    sendTelegram('🟠 <b>Stockkar - ' + nm + ': screener did not refresh</b>\n' + String(err).slice(0, 400)
       + '\n\nThe basket was NOT updated - the algo is still scanning ' + (held ? 'yesterday\'s ' + held + ' stocks' : 'its last basket')
-      + '. Open the screener on stockkar.in to check it still returns stocks.', () => {});
+      + '. Open the screener on stockkar.in to check it still returns stocks.'
+      + (wholeMarket ? '\n\n<b>' + held + ' stocks is the market list, not your screener.</b> Pause this algo and choose its screener again.' : ''), () => {});
   } catch (e) { /* an alert must never break the refresh loop */ }
 }
 function notifySavedFilterGap(name, unknownNames) {
@@ -11878,6 +11932,7 @@ function refreshAlgoScreener(job, done) {
   } else if (tab === 'saved') {
     internalPost('/saved-filter-stocks', { token, filterId: slug, filterName: cfg.screenerName }, (err, body) => {
       if (err) return done && done(err);
+      if (body && !body.ok && body.error) return done && done(body.error);   // the reason, for the daily alert
       apply(body && body.ok ? (body.data || []) : null);
     });
   } else {
@@ -14339,29 +14394,42 @@ function handleRequest(req, res) {
     getBody(({ token, filterId, filterName, limit }) => {
       if (!token) return sendJSON({ ok: false, error: 'No token provided' });
       if (!filterId && !filterName) return sendJSON({ ok: false, error: 'No saved screener selected' });
-      const lookupFilterId = uniqueNonEmptyStrings([filterId, filterName]).join('|||');
-
-      fetchSavedFilterDirect(lookupFilterId, token, limit, (directErr, directRes, directMiss) => {
-        if (directErr) return sendJSON({ ok: false, error: 'Saved filter direct fetch error: ' + directErr });
-        const directStocks = directRes ? pickStockRowsFromPayload(directRes.data) : [];
-        if (directStocks.length) {
-          console.log('[SAVED FILTER DIRECT] count:', directStocks.length, '| source:', directRes.sourcePath);
-          return sendJSON({ ok: true, data: directStocks, total: directStocks.length, filterName: filterName || filterId, sourcePath: directRes.sourcePath });
-        }
-        if (directMiss) console.log('[SAVED FILTER DIRECT] no rows, fallback mapper:', directMiss);
-
-      // Step 1: Get filter config using slug
-      stockkarGet('/api/saved-filter/slug/' + encodeURIComponent(filterId || filterName || ''), token, (err1, r1) => {
+      const slugPath = '/api/saved-filter/slug/' + encodeURIComponent(filterId || filterName || '');
+      const max = Math.min(Number(limit) || STOCKKAR_MAX_LIMIT, STOCKKAR_MAX_LIMIT);
+      // Step 1: the saved settings, by slug.
+      stockkarGet(slugPath, token, (err1, r1) => {
         if (err1) return sendJSON({ ok: false, error: 'Filter config error: ' + err1 });
-
-        const config = r1?.data || {};
-        const rawFilters = config.filters || {};
+        const config = (r1 && r1.data) || {};
+        // Names and settings out of the saved screener (it may be a copy of a stranger's)
+        // go onto the page and into a Telegram message, which refuses a stray "<".
+        const plain = (s) => String(s).replace(/[<>]/g, '');
+        const nm = plain(config.name || filterName || filterId);
+        const notLoaded = (why) => sendJSON({ ok: false, error: 'Screener "' + nm + '" ' + plain(why) + '. Stocks NOT loaded, so a wrong universe is never traded.' });
+        // A SCREENER THAT COULD NOT BE READ IS NOT A SCREENER WITHOUT FILTERS
+        // (2026-12-24). Deleted, signed out or no longer Pro, its missing settings
+        // passed as "no filters" - the query for nearly the whole market - and the
+        // morning refresh would have put that list into a running algo.
+        const refused = stockkarRefusal(r1);
+        if (refused) return notLoaded('could not be opened on stockkar.in: ' + refused);
+        const notOne = require('./savedfilter').notAStocklabScreener(config);
+        if (notOne) return notLoaded(notOne);
+        const rawFilters = config.filters;
+        // THE DURABLE FIX, the day stockkar.in offers it (docs/SAVED-SCREENER-PARITY.md):
+        // its own translator behind this address. Asked before the guard, so even a card
+        // this version does not know would work. Until then it answers 404 - as did the
+        // other 32 addresses that were guessed, one after another, before 2026-12-24.
+        stockkarGet(stockkarPathWithPaging(slugPath + '/stocks?include_technicals=true', max, 0), token, (err0, r0) => {
+        if (/timed out/i.test(String(err0 || ''))) return sendJSON({ ok: false, error: 'Stockkar API not responding (timed out). Try again in a moment.' });
+        const listed = !err0 && !stockkarRefusal(r0) ? pickStockRowsFromPayload(r0.data) : [];
+        if (listed.length) {
+          console.log('[SAVED FILTER DIRECT] count:', listed.length);
+          return sendJSON({ ok: true, data: listed, total: listed.length, filterName: config.name, sourcePath: r0.path });
+        }
         // PARITY GUARD (2026-09-08): a filter the mapper does not know used to be
         // silently dropped - a wider universe, wrong stocks. Refuse instead, so a
         // wrong basket is never loaded, and say which filter needs mapping.
-        const unknownNames = require('./savedfilter').unknownSavedFilterNames(rawFilters.activeFilters);
+        const unknownNames = require('./savedfilter').unknownSavedFilterNames(rawFilters.activeFilters).map(plain);
         if (unknownNames.length) {
-          const nm = config.name || filterName || filterId;
           notifySavedFilterGap(nm, unknownNames);
           return sendJSON({ ok: false, error: 'Screener "' + nm + '" uses ' + unknownNames.map(n => '"' + n + '"').join(', ')
             + ' which Stockkar Algo cannot map yet. Stocks NOT loaded, so a wrong universe is never traded. Tell support to add the mapping.' });
@@ -14373,21 +14441,25 @@ function handleRequest(req, res) {
         // faithful port of that (page.jsx buildFetchArgsFromFilters + FetchStocks.js),
         // proven byte-for-byte against the owner's 71 real screeners. The hand
         // mapper it replaces matched 0 of them. It is fed the same inputs the
-        // page uses: rolling dates resolved against the live calendars, and the
-        // page's live defaults (ranges + latest quarter) for missing fields.
+        // page uses: rolling dates resolved against the live calendars, the
+        // page's live defaults (ranges + newest quarter) for missing fields, and
+        // tonight's levels and company-size edges (2026-12-24).
         const needsRoll = hasRollingDates(rawFilters);
-        const finish = (f, defaults) => {
+        const finish = (f, defaults, night) => {
           const q = buildSavedFilterQuery(f, {
-            limit: Math.min(Number(limit) || STOCKKAR_MAX_LIMIT, STOCKKAR_MAX_LIMIT),
+            limit: max,
             offset: 0,
             defaults,
+            night,
           });
           const query = '/api/global-filter/stocks?' + q.toString();
           console.log('[FILTER STOCKS] name:', config.name, '| filters:', JSON.stringify(f.activeFilters || []),
-            '| rolling:', needsRoll ? 'resolved' : 'none', '| defaults:', defaults ? 'live' : 'none');
+            '| rolling:', needsRoll ? 'resolved' : 'none', '| defaults:', defaults ? 'live' : 'none', '| tonight:', Object.keys(night).join('+') || 'not used');
           console.log('[FILTER STOCKS] Query:', query.slice(0, 400));
           stockkarGet(query, token, (err2, r2) => {
             if (err2) return sendJSON({ ok: false, error: 'Stocks fetch error: ' + err2 });
+            const no = stockkarRefusal(r2);      // e.g. "Fundamental filters are a Pro feature"
+            if (no) return notLoaded('was refused by stockkar.in: ' + no);
             const d = r2?.data;
             const stocks = Array.isArray(d) ? d :
                            Array.isArray(d?.data) ? d.data :
@@ -14397,19 +14469,23 @@ function handleRequest(req, res) {
             sendJSON({ ok: true, data: stocks, total: Number(d?.count) || stocks.length, filterName: config.name });
           });
         };
-        fetchStockkarLiveDefaults(token, (defaults) => {
-          if (!needsRoll) return finish(rawFilters, defaults);
+        fetchStockkarLiveDefaults(token, (defaults) => fetchStocklabNight(token, savedFilterNeeds(rawFilters), (night) => {
+          // A setting the port does not know, or one that needs an answer that did not
+          // come, is refused by name - the guard above only sees the names of the cards.
+          const gaps = savedFilterGaps(rawFilters, night, defaults);
+          if (gaps.length) return notLoaded('cannot be translated: ' + gaps.join('; '));
+          if (!needsRoll) return finish(rawFilters, defaults, night);
           fetchStockkarCalendars(token, (cals) => {
             if (!cals.daily.length) {
               // No calendar => we cannot resolve. Fail LOUDLY rather than silently
               // querying garbage dates and reporting "no stocks found".
               return sendJSON({ ok: false, error: 'This screener uses rolling dates but the trading calendar could not be loaded \u2014 try again in a moment.' });
             }
-            finish(resolveRollingFilterDates(rawFilters, cals), defaults);
+            finish(resolveRollingFilterDates(rawFilters, cals), defaults, night);
           });
+        }));
         });
       });
-          });
     });
     return;
   }
@@ -17475,6 +17551,8 @@ if (process.env.STOCKKAR_TEST_INTERNALS === '1') {
     brokerFollowContext, algoFollowVerdict, moveJobBroker, followActiveBroker, brokerFollowForCard,
     getActiveBroker, writeActiveBroker, readAlgoSchedule, writeAlgoSchedule, entitlements,
     resetSwingCache: () => { _swingCache.clear(); _swingWaiters.clear(); },
+    // A saved Stocklab screener, from stockkar.in to the basket and the alert (2026-12-24).
+    resetStocklabCache: () => { _stocklabNight.clear(); _liveDefaultsCache = { at: 0, value: null }; }, refreshAlgoScreener, notifyScreenerRefreshFailure,
     scripMasterCaches: () => ({ dhan: dhanSecurityCache, series: dhanSeriesCache, lot: dhanLotCache, equity: equityInstrumentCache, angel: angelInstrumentCache }),
     resetScripMasterCaches: () => {
       dhanSecurityCache = null; dhanSecurityCacheAt = 0; dhanSeriesCache = {}; dhanLotCache = {}; equityInstrumentCache = null; equityInstrumentCacheAt = 0;
